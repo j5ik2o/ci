@@ -246,6 +246,13 @@ export function checkEngines(list, reportEngines, resolved, probeTool) {
         reason:
           "動いていません（.aislop/config.yml などで外されていないか確かめてください）",
       });
+    } else if (engine.failed) {
+      problems.push({
+        engine: name,
+        reason: engine.skipReason
+          ? `failed になりました。${engine.skipReason}`
+          : "failed になりました",
+      });
     } else if (engine.skipped) {
       const missing = engine.missingTools ?? [];
       if (missing.length === 0) {
@@ -324,6 +331,13 @@ export function checkReport(list, report, probeTool) {
   if (coverageProblem !== null) {
     failures.push(
       `aislop のスキャンが対象を見ていない疑いがあります。${coverageProblem}。`,
+    );
+  }
+  if (report.score === null || report.scoreable === false) {
+    const failedEngines = report.coverage?.failedEngines;
+    const names = Array.isArray(failedEngines) && failedEngines.length>0 ? `失敗したエンジン（coverage.failedEngines）: ${failedEngines.join("、")}。` : "";
+    failures.push(
+      `aislop の結果に点が付いていません（score: ${JSON.stringify(report.score ?? null)}、scoreable: ${JSON.stringify(report.scoreable ?? null)}）。${names}点が付いていない結果は、指摘が一覧と一致しても通しません。エンジンが失敗していないか確かめてください。`,
     );
   }
   const engineProblems = checkEngines(list, report.engines, resolved, probeTool);
@@ -638,8 +652,14 @@ export async function runChecks({
     );
   }
   assertBiomeRuns(runBiome(resolve(TOOL_SPECIFIERS["@biomejs/biome"])));
-  const report = scan(await runScan());
+  const scanResult = await runScan();
+  const report = scan(scanResult);
   const failures = checkReport(list, report, probeTool);
+  if (scanResult.status !== 0 && scanResult.status !== 1) {
+    failures.push(
+      `aislop scan の終了コードが ${scanResult.status} です。0 か 1 以外の終了コードは aislop の判定の外で終わったものなので、JSON が読めて指摘が一覧と一致しても通しません。`,
+    );
+  }
   if (failures.length === 0) {
     logSuccess(
       `aislop@${report.cliVersion} の warn 以上の指摘は、${acceptedLabel} と一致します。`,

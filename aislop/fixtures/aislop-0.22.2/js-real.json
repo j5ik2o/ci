@@ -1,0 +1,266 @@
+{
+  "schemaVersion": "1",
+  "cliVersion": "0.22.2",
+  "version": "0.22.2",
+  "score": 87,
+  "label": "Healthy",
+  "scoreable": true,
+  "coverage": {
+    "supportedFiles": 281,
+    "unsupportedFiles": 0,
+    "dominantUnsupported": null,
+    "scoreable": true
+  },
+  "engines": {
+    "format": {
+      "issues": 0,
+      "skipped": false,
+      "missingTools": [
+        "ruff"
+      ]
+    },
+    "lint": {
+      "issues": 1,
+      "skipped": false,
+      "missingTools": [
+        "ruff"
+      ]
+    },
+    "code-quality": {
+      "issues": 5,
+      "skipped": false
+    },
+    "ai-slop": {
+      "issues": 6,
+      "skipped": false
+    },
+    "security": {
+      "issues": 15,
+      "skipped": false
+    }
+  },
+  "diagnostics": [
+    {
+      "filePath": "packages/library/src/internal/sqlite-blocking-execution.ts",
+      "engine": "lint",
+      "rule": "unicorn/no-useless-spread",
+      "severity": "warning",
+      "message": "Using a spread operator here creates a new array unnecessarily.",
+      "line": 101
+    },
+    {
+      "filePath": "package.json",
+      "engine": "code-quality",
+      "rule": "knip/skipped",
+      "severity": "info",
+      "message": "Unused code check skipped: Knip is not set up in this project",
+      "line": 0
+    },
+    {
+      "filePath": "packages/library/src/internal/spanner-migration-plan.ts",
+      "engine": "code-quality",
+      "rule": "complexity/file-too-large",
+      "severity": "warning",
+      "message": "File too large (limit: 400, flagged above 441 lines)",
+      "line": 0
+    },
+    {
+      "filePath": "tools/user-docs/check.py",
+      "engine": "code-quality",
+      "rule": "complexity/file-too-large",
+      "severity": "warning",
+      "message": "File too large (limit: 400, flagged above 441 lines)",
+      "line": 0
+    },
+    {
+      "filePath": "tools/user-docs/check.py",
+      "engine": "code-quality",
+      "rule": "complexity/function-too-long",
+      "severity": "warning",
+      "message": "Function too long (limit: 80, flagged above 88 lines)",
+      "line": 180
+    },
+    {
+      "filePath": "packages/library/src/internal/memory-event-store.ts",
+      "engine": "code-quality",
+      "rule": "code-quality/duplicate-block",
+      "severity": "warning",
+      "message": "Duplicate code block — extract a shared helper",
+      "line": 241
+    },
+    {
+      "filePath": ".github/bump-snapshot-version.js",
+      "engine": "ai-slop",
+      "rule": "ai-slop/console-leftover",
+      "severity": "warning",
+      "message": "console.log/debug/info statement left in production code",
+      "line": 46
+    },
+    {
+      "filePath": ".github/set-package-version.js",
+      "engine": "ai-slop",
+      "rule": "ai-slop/console-leftover",
+      "severity": "warning",
+      "message": "console.log/debug/info statement left in production code",
+      "line": 34
+    },
+    {
+      "filePath": ".github/create-release-note-body.py",
+      "engine": "ai-slop",
+      "rule": "ai-slop/narrative-comment",
+      "severity": "warning",
+      "message": "Narrative comment block (decorative separator)",
+      "line": 2
+    },
+    {
+      "filePath": ".github/create-release-note-header.py",
+      "engine": "ai-slop",
+      "rule": "ai-slop/narrative-comment",
+      "severity": "warning",
+      "message": "Narrative comment block (decorative separator)",
+      "line": 2
+    },
+    {
+      "filePath": ".github/next-semver.py",
+      "engine": "ai-slop",
+      "rule": "ai-slop/narrative-comment",
+      "severity": "warning",
+      "message": "Narrative comment block (decorative separator)",
+      "line": 2
+    },
+    {
+      "filePath": ".github/semver-level.py",
+      "engine": "ai-slop",
+      "rule": "ai-slop/narrative-comment",
+      "severity": "warning",
+      "message": "Narrative comment block (decorative separator)",
+      "line": 2
+    },
+    {
+      "filePath": "packages/library/src/internal/sqlite-layout.ts",
+      "engine": "security",
+      "rule": "security/shell-injection",
+      "severity": "error",
+      "message": "Possible shell injection — user input in command execution",
+      "line": 12
+    },
+    {
+      "filePath": "packages/library/src/internal/sqlite-layout.ts",
+      "engine": "security",
+      "rule": "security/sql-injection",
+      "severity": "error",
+      "message": "Possible SQL injection — template literal in query",
+      "line": 12
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "uuid (moderate) — uuid: Missing buffer bounds check in v3/v5/v6 when buf is provided",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "error",
+      "message": "js-yaml (high) — JS-YAML: Quadratic-complexity DoS in merge key handling via repeated aliases (4 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "protobufjs (moderate) — protobufjs : Schema-derived names can shadow runtime-significant properties (2 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "@babel/core (low) — @babel/core: Arbitrary File Read via sourceMappingURL Comment",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "error",
+      "message": "brace-expansion (high) — brace-expansion: DoS via exponential-time expansion of consecutive non-expanding {} groups (12 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "error",
+      "message": "browserslist (high) — Browserslist: Unbounded memory growth (no cache eviction) via distinct query results, leading to eventual OOM (2 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "@opentelemetry/core (moderate) — OpenTelemetry Core: Unbounded memory allocation in W3C Baggage propagation",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "baseline-browser-mapping (moderate) — baseline-browser-mapping process termination on invalid input causes denial of service",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "error",
+      "message": "@grpc/grpc-js (high) — @grpc/grpc-js: In certain configurations, getAuthContext can return unauthorized certificates as though they were authorized (2 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "error",
+      "message": "undici (high) — undici vulnerable to Denial of Service via unbounded memory in the EventSource parser (8 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "fast-uri (moderate) — fast-uri vulnerable to URI scheme spoofing via percent-encoded scheme decoding (4 advisories)",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "glob (moderate) — Glob: AbortSignal cancellation bypass allows post-timeout filesystem traversal",
+      "line": 0
+    },
+    {
+      "filePath": "package.json",
+      "engine": "security",
+      "rule": "security/vulnerable-dependency",
+      "severity": "warning",
+      "message": "minimatch (moderate) — minimatch has potential denial of service via globparts amplification",
+      "line": 0
+    }
+  ],
+  "summary": {
+    "errors": 7,
+    "warnings": 19,
+    "fixable": 6,
+    "files": 281
+  }
+}

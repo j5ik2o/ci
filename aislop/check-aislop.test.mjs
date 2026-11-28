@@ -887,3 +887,213 @@ describe("scan の制限時間（issue #20）", () => {
     }
   });
 });
+
+describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
+  // 固定例は aislop 0.22.2 の `scan --json` の実出力から、検査が読む所だけを写したもの。
+  // 出どころ（確かめの報告の生データ <tag>.json）: all-linters-failed は obs1-0222、
+  // oxlint-unavailable は obs2u-0222、mixed-linter-failed は obs3-0222、
+  // js-real は js-0222、go-real-missing-tools は go-0222。
+  const readFixture = (name) =>
+    JSON.parse(
+      readFileSync(
+        path.join(here, "fixtures", "aislop-0.22.2", `${name}.json`),
+        "utf8",
+      ),
+    );
+  // scan の終了コード（同じ生データの <tag>.code の値）。
+  const SCAN_STATUS = {
+    "all-linters-failed": 1,
+    "oxlint-unavailable": 1,
+    "mixed-linter-failed": 1,
+    "js-real": 1,
+    "go-real-missing-tools": 0,
+  };
+  // 一覧は、確かめのときと同じく warn 以上の指摘をそのまま受け入れて作る。
+  // 指摘の照合では落ちない形にして、エンジンと点と終了コードの読み方だけを見る。
+  const listFor = (report) => ({
+    engines: Object.keys(report.engines),
+    missingToolsAllowed: {
+      ruff: "テスト用: この環境には導入しない",
+      "golangci-lint": "テスト用: この環境には導入しない",
+    },
+    accepted: [
+      {
+        reason: "テスト用: 0.22.2 の出力をそのまま受け入れる",
+        findings: report.diagnostics
+          .filter((d) => d.severity === "error" || d.severity === "warning")
+          .map((d) => ({
+            engine: d.engine,
+            rule: d.rule,
+            file: d.filePath,
+            message: d.message,
+          })),
+      },
+    ],
+  });
+  // ruff は実行ファイルの有無で未導入を確かめられるが、golangci-lint は確かめる方法が無い
+  // （createProbeTool の今の扱い）。
+  const probeLikeCreateProbeTool = (tool) => tool === "ruff";
+  const absentAll = () => true;
+  // 道具の解決と biome の起動は通る（scan の前の確かめを通った後の、JSON の側を見る）。
+  const runWith = async (report, { status, probeTool = probeLikeCreateProbeTool } = {}) => {
+    const successes = [];
+    const failures = [];
+    const code = await runChecks({
+      readList: () => listFor(report),
+      resolve: () => "/resolved",
+      runBiome: () => ({ status: 0 }),
+      runScan: () => ({ stdout: JSON.stringify(report), stderr: "", status }),
+      probeTool,
+      acceptedLabel: "scripts/aislop-accepted.json",
+      logSuccess: (m) => successes.push(m),
+      logFailure: (m) => failures.push(m),
+    });
+    return { code, successes, failures, output: [...successes, ...failures].join("\n") };
+  };
+  const runFixture = (name, options = {}) =>
+    runWith(readFixture(name), { status: SCAN_STATUS[name], ...options });
+  // mixed-linter-failed から、エンジンの記録の failed と skipReason だけを消す。
+  // 点を伏せたこと（score: null・scoreable: false・coverage.failedEngines）は残る。
+  const withoutEngineFailure = () => {
+    const report = readFixture("mixed-linter-failed");
+    const { failed, skipReason, ...lint } = report.engines.lint;
+    assert.equal(failed, true);
+    assert.equal(skipReason, "golangci-lint failed (exit 3)");
+    return { ...report, engines: { ...report.engines, lint } };
+  };
+
+  describe("一部のリンターだけ失敗（lint: skipped false・failed true）", () => {
+    it("checkEngines は lint を問題に挙げ、理由に skipReason を出す", () => {
+      const report = readFixture("mixed-linter-failed");
+      const problems = checkEngines(
+        listFor(report),
+        report.engines,
+        [],
+        absentAll,
+      );
+      const lint = problems.filter((p) => p.engine === "lint");
+      assert.equal(lint.length, 1, JSON.stringify(problems));
+      assert.match(lint[0].reason, /golangci-lint failed \(exit 3\)/);
+    });
+
+    it("指摘が一覧と一致しても、終了コード 1 で落ち、説明に skipReason を出す", async () => {
+      const { code, output } = await runFixture("mixed-linter-failed");
+      assert.equal(code, 1, output);
+      assert.match(output, /lint/);
+      assert.match(output, /golangci-lint failed \(exit 3\)/);
+      assert.doesNotMatch(output, /一致します/);
+    });
+  });
+
+  describe("全部のリンターが失敗（lint: skipped true・failed true）", () => {
+    it("checkEngines の理由は failed の理由で、欠けた道具の記録が無い skipped とは言わない", () => {
+      const report = readFixture("all-linters-failed");
+      const problems = checkEngines(
+        listFor(report),
+        report.engines,
+        [],
+        absentAll,
+      );
+      const lint = problems.filter((p) => p.engine === "lint");
+      assert.equal(lint.length, 1, JSON.stringify(problems));
+      assert.match(lint[0].reason, /golangci-lint failed \(exit 3\)/);
+      assert.doesNotMatch(lint[0].reason, /欠けた道具の記録が無い/);
+    });
+
+    it("終了コード 1 で落ち、説明は failed の理由になる", async () => {
+      const { code, output } = await runFixture("all-linters-failed");
+      assert.equal(code, 1, output);
+      assert.match(output, /golangci-lint failed \(exit 3\)/);
+      assert.doesNotMatch(output, /欠けた道具の記録が無い/);
+    });
+  });
+
+  describe("oxlint が解決できない（lint: failed true・skipReason oxlint is unavailable）", () => {
+    it("scan の前の道具の解決を通った後でも、JSON の失敗の記録で落ち、その理由を出す", async () => {
+      const { code, output } = await runFixture("oxlint-unavailable");
+      assert.equal(code, 1, output);
+      assert.match(output, /oxlint is unavailable/);
+      assert.doesNotMatch(output, /欠けた道具の記録が無い/);
+      assert.doesNotMatch(output, /道具を解決できません/);
+    });
+  });
+
+  describe("点を伏せた結果（エンジンの記録に failed が無い形）", () => {
+    it("score: null・scoreable: false なら、指摘が一致しても落ち、coverage.failedEngines を名指しする", async () => {
+      const report = withoutEngineFailure();
+      assert.equal(report.score, null);
+      assert.equal(report.scoreable, false);
+      assert.deepEqual(report.coverage.failedEngines, ["lint"]);
+      const failures = checkReport(listFor(report), report, absentAll);
+      assert.ok(failures.length > 0, "点を伏せた結果が通った");
+      assert.match(failures.join("\n"), /lint/);
+      const run = await runWith(report, { status: 1, probeTool: absentAll });
+      assert.equal(run.code, 1, run.output);
+    });
+
+    it("score が null なら、scoreable と failedEngines が無くても落ちる", () => {
+      const base = withoutEngineFailure();
+      const { failedEngines, ...coverage } = base.coverage;
+      assert.deepEqual(failedEngines, ["lint"]);
+      const report = {
+        ...base,
+        scoreable: true,
+        coverage: { ...coverage, scoreable: true },
+      };
+      assert.equal(report.score, null);
+      assert.ok(
+        checkReport(listFor(report), report, absentAll).length > 0,
+        "score: null の結果が通った",
+      );
+    });
+
+    it("scoreable が false なら、score が数でも落ちる", () => {
+      const report = { ...withoutEngineFailure(), score: 84 };
+      assert.equal(report.scoreable, false);
+      assert.ok(
+        checkReport(listFor(report), report, absentAll).length > 0,
+        "scoreable: false の結果が通った",
+      );
+    });
+  });
+
+  describe("scan の終了コード", () => {
+    // 0.22.2 の scan は、終了コードを computeScanExitCode（0 か 1）だけで決める。
+    // 1 は失敗したエンジン・error の指摘・設定（ci.failBelow・ci.failOnMissingTools・
+    // baseline）のどれでも立つので、1 だけでは落とさない。0 でも 1 でもない終了は
+    // aislop の判定の外で終わったものなので、JSON が読めて一覧と一致しても落とす。
+    for (const status of [2, null]) {
+      it(`終了コード ${status} は、JSON が読めて一覧と一致しても落とす`, async () => {
+        const { code, output } = await runFixture("js-real", { status });
+        assert.equal(code, 1, output);
+        assert.doesNotMatch(output, /一致します/);
+      });
+    }
+  });
+
+  describe("今の扱いを変えない（回帰）", () => {
+    it("JS の実プロジェクトの形（終了コード 1・score 87・error 7 件・一覧と一致）は通る", async () => {
+      const report = readFixture("js-real");
+      assert.equal(report.score, 87);
+      assert.equal(report.summary.errors, 7);
+      const { code, output } = await runFixture("js-real");
+      assert.equal(code, 0, output);
+      assert.match(output, /aislop@0\.22\.2 の warn 以上の指摘は、scripts\/aislop-accepted\.json と一致します/);
+    });
+
+    it("Go の実プロジェクトの形で、golangci-lint の未導入を確かめられなければ、今の理由で落ちる", async () => {
+      const report = readFixture("go-real-missing-tools");
+      assert.equal(report.engines.lint.skipReason, "missing tools: ruff, golangci-lint");
+      assert.equal(report.engines.lint.failed, undefined);
+      const { code, output } = await runFixture("go-real-missing-tools");
+      assert.equal(code, 1, output);
+      assert.match(output, /lint: skipped になりました。欠けた道具 golangci-lint の未導入を、検査側で確かめられませんでした/);
+    });
+
+    it("Go の実プロジェクトの形で、欠けた道具の未導入をすべて確かめられれば通る", async () => {
+      const { code, output } = await runFixture("go-real-missing-tools", { probeTool: absentAll });
+      assert.equal(code, 0, output);
+      assert.match(output, /一致します/);
+    });
+  });
+});

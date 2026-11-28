@@ -889,17 +889,168 @@ describe("scan の制限時間（issue #20）", () => {
 });
 
 describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
-  // 固定例は aislop 0.22.2 の `scan --json` の実出力から、検査が読む所だけを写したもの。
+  // 固定例は aislop 0.22.2 の `scan --json` の実出力から、検査が読む所だけを写したもの
+  // （elapsed と、diagnostics の検査が読まない欄は除いた）。
   // 出どころ（確かめの報告の生データ <tag>.json）: all-linters-failed は obs1-0222、
   // oxlint-unavailable は obs2u-0222、mixed-linter-failed は obs3-0222、
-  // js-real は js-0222、go-real-missing-tools は go-0222。
-  const readFixture = (name) =>
-    JSON.parse(
-      readFileSync(
-        path.join(here, "fixtures", "aislop-0.22.2", `${name}.json`),
-        "utf8",
-      ),
-    );
+  // js-real は js-0222（event-store-adapter-js 78e6118）、
+  // go-real-missing-tools は go-0222（event-store-adapter-go 0617d79）。
+  // 別のファイルに置かないのは、bootstrap の test の口が check-aislop.mjs と
+  // このファイルだけを取ってきて流すため。
+  const AISLOP_0222_REPORTS = {
+    "mixed-linter-failed": {
+      schemaVersion: "1",
+      cliVersion: "0.22.2",
+      version: "0.22.2",
+      score: null,
+      label: "not scored",
+      scoreable: false,
+      coverage: {"supportedFiles":2,"unsupportedFiles":0,"dominantUnsupported":null,"scoreable":false,"failedEngines":["lint"]},
+      engines: {
+        "format": {"issues":0,"skipped":false},
+        "lint": {"issues":2,"skipped":false,"failed":true,"skipReason":"golangci-lint failed (exit 3)"},
+        "code-quality": {"issues":1,"skipped":false},
+        "ai-slop": {"issues":1,"skipped":false},
+        "security": {"issues":1,"skipped":false},
+      },
+      diagnostics: [
+        {"filePath":"src/index.js","engine":"lint","rule":"eslint/no-unused-vars","severity":"warning","message":"Variable 'answer' is declared but never used. Unused variables should start with a '_'.","line":1},
+        {"filePath":"src/index.js","engine":"lint","rule":"eslint/no-debugger","severity":"warning","message":"`debugger` statement is not allowed","line":2},
+        {"filePath":"package.json","engine":"code-quality","rule":"knip/skipped","severity":"info","message":"Unused code check skipped: Knip is not set up in this project","line":0},
+        {"filePath":"src/index.js","engine":"ai-slop","rule":"ai-slop/console-leftover","severity":"warning","message":"console.log/debug/info statement left in production code","line":3},
+        {"filePath":"package.json","engine":"security","rule":"security/dependency-audit-skipped","severity":"info","message":"Dependency audit skipped (npm audit): lockfile is missing","line":0},
+      ],
+      summary: {"errors":0,"warnings":3,"fixable":1,"files":2},
+    },
+    "all-linters-failed": {
+      schemaVersion: "1",
+      cliVersion: "0.22.2",
+      version: "0.22.2",
+      score: null,
+      label: "not scored",
+      scoreable: false,
+      coverage: {"supportedFiles":1,"unsupportedFiles":0,"dominantUnsupported":null,"scoreable":false,"failedEngines":["lint"]},
+      engines: {
+        "format": {"issues":0,"skipped":false},
+        "lint": {"issues":0,"skipped":true,"failed":true,"skipReason":"golangci-lint failed (exit 3)"},
+        "code-quality": {"issues":0,"skipped":false},
+        "ai-slop": {"issues":0,"skipped":false},
+        "security": {"issues":0,"skipped":false},
+      },
+      diagnostics: [],
+      summary: {"errors":0,"warnings":0,"fixable":0,"files":1},
+    },
+    "oxlint-unavailable": {
+      schemaVersion: "1",
+      cliVersion: "0.22.2",
+      version: "0.22.2",
+      score: null,
+      label: "not scored",
+      scoreable: false,
+      coverage: {"supportedFiles":1,"unsupportedFiles":0,"dominantUnsupported":null,"scoreable":false,"failedEngines":["lint"]},
+      engines: {
+        "format": {"issues":0,"skipped":false},
+        "lint": {"issues":0,"skipped":true,"failed":true,"skipReason":"oxlint is unavailable"},
+        "code-quality": {"issues":1,"skipped":false},
+        "ai-slop": {"issues":1,"skipped":false},
+        "security": {"issues":1,"skipped":false},
+      },
+      diagnostics: [
+        {"filePath":"package.json","engine":"code-quality","rule":"knip/skipped","severity":"info","message":"Unused code check skipped: Knip is not set up in this project","line":0},
+        {"filePath":"src/index.js","engine":"ai-slop","rule":"ai-slop/console-leftover","severity":"warning","message":"console.log/debug/info statement left in production code","line":3},
+        {"filePath":"package.json","engine":"security","rule":"security/dependency-audit-skipped","severity":"info","message":"Dependency audit skipped (npm audit): lockfile is missing","line":0},
+      ],
+      summary: {"errors":0,"warnings":1,"fixable":1,"files":1},
+    },
+    "js-real": {
+      schemaVersion: "1",
+      cliVersion: "0.22.2",
+      version: "0.22.2",
+      score: 87,
+      label: "Healthy",
+      scoreable: true,
+      coverage: {"supportedFiles":281,"unsupportedFiles":0,"dominantUnsupported":null,"scoreable":true},
+      engines: {
+        "format": {"issues":0,"skipped":false,"missingTools":["ruff"]},
+        "lint": {"issues":1,"skipped":false,"missingTools":["ruff"]},
+        "code-quality": {"issues":5,"skipped":false},
+        "ai-slop": {"issues":6,"skipped":false},
+        "security": {"issues":15,"skipped":false},
+      },
+      diagnostics: [
+        {"filePath":"packages/library/src/internal/sqlite-blocking-execution.ts","engine":"lint","rule":"unicorn/no-useless-spread","severity":"warning","message":"Using a spread operator here creates a new array unnecessarily.","line":101},
+        {"filePath":"package.json","engine":"code-quality","rule":"knip/skipped","severity":"info","message":"Unused code check skipped: Knip is not set up in this project","line":0},
+        {"filePath":"packages/library/src/internal/spanner-migration-plan.ts","engine":"code-quality","rule":"complexity/file-too-large","severity":"warning","message":"File too large (limit: 400, flagged above 441 lines)","line":0},
+        {"filePath":"tools/user-docs/check.py","engine":"code-quality","rule":"complexity/file-too-large","severity":"warning","message":"File too large (limit: 400, flagged above 441 lines)","line":0},
+        {"filePath":"tools/user-docs/check.py","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":180},
+        {"filePath":"packages/library/src/internal/memory-event-store.ts","engine":"code-quality","rule":"code-quality/duplicate-block","severity":"warning","message":"Duplicate code block — extract a shared helper","line":241},
+        {"filePath":".github/bump-snapshot-version.js","engine":"ai-slop","rule":"ai-slop/console-leftover","severity":"warning","message":"console.log/debug/info statement left in production code","line":46},
+        {"filePath":".github/set-package-version.js","engine":"ai-slop","rule":"ai-slop/console-leftover","severity":"warning","message":"console.log/debug/info statement left in production code","line":34},
+        {"filePath":".github/create-release-note-body.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":".github/create-release-note-header.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":".github/next-semver.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":".github/semver-level.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":"packages/library/src/internal/sqlite-layout.ts","engine":"security","rule":"security/shell-injection","severity":"error","message":"Possible shell injection — user input in command execution","line":12},
+        {"filePath":"packages/library/src/internal/sqlite-layout.ts","engine":"security","rule":"security/sql-injection","severity":"error","message":"Possible SQL injection — template literal in query","line":12},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"uuid (moderate) — uuid: Missing buffer bounds check in v3/v5/v6 when buf is provided","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"error","message":"js-yaml (high) — JS-YAML: Quadratic-complexity DoS in merge key handling via repeated aliases (4 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"protobufjs (moderate) — protobufjs : Schema-derived names can shadow runtime-significant properties (2 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"@babel/core (low) — @babel/core: Arbitrary File Read via sourceMappingURL Comment","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"error","message":"brace-expansion (high) — brace-expansion: DoS via exponential-time expansion of consecutive non-expanding {} groups (12 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"error","message":"browserslist (high) — Browserslist: Unbounded memory growth (no cache eviction) via distinct query results, leading to eventual OOM (2 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"@opentelemetry/core (moderate) — OpenTelemetry Core: Unbounded memory allocation in W3C Baggage propagation","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"baseline-browser-mapping (moderate) — baseline-browser-mapping process termination on invalid input causes denial of service","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"error","message":"@grpc/grpc-js (high) — @grpc/grpc-js: In certain configurations, getAuthContext can return unauthorized certificates as though they were authorized (2 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"error","message":"undici (high) — undici vulnerable to Denial of Service via unbounded memory in the EventSource parser (8 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"fast-uri (moderate) — fast-uri vulnerable to URI scheme spoofing via percent-encoded scheme decoding (4 advisories)","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"glob (moderate) — Glob: AbortSignal cancellation bypass allows post-timeout filesystem traversal","line":0},
+        {"filePath":"package.json","engine":"security","rule":"security/vulnerable-dependency","severity":"warning","message":"minimatch (moderate) — minimatch has potential denial of service via globparts amplification","line":0},
+      ],
+      summary: {"errors":7,"warnings":19,"fixable":6,"files":281},
+    },
+    "go-real-missing-tools": {
+      schemaVersion: "1",
+      cliVersion: "0.22.2",
+      version: "0.22.2",
+      score: 96,
+      label: "Healthy",
+      scoreable: true,
+      coverage: {"supportedFiles":224,"unsupportedFiles":0,"dominantUnsupported":null,"scoreable":true},
+      engines: {
+        "format": {"issues":0,"skipped":false,"missingTools":["ruff"]},
+        "lint": {"issues":0,"skipped":true,"skipReason":"missing tools: ruff, golangci-lint","missingTools":["ruff","golangci-lint"]},
+        "code-quality": {"issues":15,"skipped":false},
+        "ai-slop": {"issues":7,"skipped":false},
+        "security": {"issues":0,"skipped":false},
+      },
+      diagnostics: [
+        {"filePath":"bigtable/persist_event.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":33},
+        {"filePath":"bigtable/persist_event.go","engine":"code-quality","rule":"complexity/too-many-params","severity":"warning","message":"Function has too many parameters (max: 6)","line":184},
+        {"filePath":"internal/apisurface/check.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":293},
+        {"filePath":"internal/conformance/manifest.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":53},
+        {"filePath":"internal/conformance/observation.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":15},
+        {"filePath":"internal/conformance/observation.go","engine":"code-quality","rule":"complexity/too-many-params","severity":"warning","message":"Function has too many parameters (max: 6)","line":15},
+        {"filePath":"internal/conformance/scenario.go","engine":"code-quality","rule":"complexity/file-too-large","severity":"warning","message":"File too large (limit: 600, flagged above 660 lines)","line":0},
+        {"filePath":"internal/conformance/scenario.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":97},
+        {"filePath":"internal/conformance/scenario_runner.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":28},
+        {"filePath":"internal/dynamodbtest/request_observation.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":105},
+        {"filePath":"internal/dynamodbtest/retention.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":29},
+        {"filePath":"spanner/layout.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":106},
+        {"filePath":"spanner/layout.go","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":198},
+        {"filePath":"tools/user-docs/check.py","engine":"code-quality","rule":"complexity/file-too-large","severity":"warning","message":"File too large (limit: 400, flagged above 441 lines)","line":0},
+        {"filePath":"tools/user-docs/check.py","engine":"code-quality","rule":"complexity/function-too-long","severity":"warning","message":"Function too long (limit: 80, flagged above 88 lines)","line":180},
+        {"filePath":".github/create-release-note-body.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":".github/create-release-note-header.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":".github/next-semver.py","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (decorative separator)","line":2},
+        {"filePath":"bigtable/persist_event.go","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (phase/section header)","line":80},
+        {"filePath":"bigtable/persist_event.go","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (phase/section header)","line":95},
+        {"filePath":"bigtable/persist_event.go","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (phase/section header)","line":107},
+        {"filePath":"internal/conformance/doc.go","engine":"ai-slop","rule":"ai-slop/narrative-comment","severity":"warning","message":"Narrative comment block (justification prose)","line":1},
+      ],
+      summary: {"errors":0,"warnings":22,"fixable":7,"files":224},
+    },
+  };
+  const readFixture = (name) => structuredClone(AISLOP_0222_REPORTS[name]);
   // scan の終了コード（同じ生データの <tag>.code の値）。
   const SCAN_STATUS = {
     "all-linters-failed": 1,

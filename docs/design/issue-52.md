@@ -105,7 +105,7 @@ runs:
 
 ### 新しいタグ
 
-マージのコミットに `aislop-check-v8` を置く（README の決まりどおり、タグは動かさない）。呼び出し側は `uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8` と書く。
+実装の PR（アクション・照合・テスト・README を入れる PR）のマージのコミットに `aislop-check-v8` を置く。この文書だけの PR のマージには置かない。README の決まりどおり、タグは動かさない。呼び出し側は `uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8` と書く。
 
 アクションのタグと pin.ref は別々に動く。アクションは自分と同じ版の正本ではなく、pin.ref の正本と比べる。そのため、v6 の呼び出し側も pin を変えずにこのアクションを使える。アクションを直す必要が出たら `aislop-check-v9` 以降を置き、呼び出し側は `uses:` の行だけを上げる。
 
@@ -188,7 +188,7 @@ takt-dash の例（`.github/workflows/ci.yml:85-86`）：
 
 順序は次のとおりとし、#52 を #476 待ちにしない。
 
-1. j5ik2o/ci：この設計の PR（アクション・照合・テスト・README）をマージし、`aislop-check-v8` を置く。
+1. j5ik2o/ci：この設計に沿った実装の PR（アクション・照合・テスト・README）をマージし、そのマージのコミットに `aislop-check-v8` を置く。
 2. 呼び出し側20件：1ステップを足す PR を出す。2件は pin のキーも足す。写しにも pin.ref にも触らないので、aislop 0.22.2 の上げの直後でも衝突しない。
 3. #476：`aislop/bootstrap.mjs` を小さくして `aislop-check-v9` 以降で配る。呼び出し側の PR では、写しと pin（ref とハッシュ）を変え、受け入れのエントリを消す。照合のステップはそのまま効く。pin.ref の正本と比べるので、写しの中身に依存しないからである。
 

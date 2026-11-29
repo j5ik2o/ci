@@ -91,11 +91,11 @@ https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<ファ�
 
 | ファイル | 変更 |
 |---|---|
-| `actions/aislop-bootstrap-verify/action.yml`（新規） | composite アクション。**入力は持たない**。照らすのは、いつも `$GITHUB_WORKSPACE/scripts/aislop-check-bootstrap.mjs` と `$GITHUB_WORKSPACE/scripts/aislop-check-pin.json` である。入力で照らす場所を変えられると、別のディレクトリに正しい写しと pin を置いて照合を通し、実際にはルートの写しを流す、ということができてしまう。`$GITHUB_ACTION_PATH/../../` で同じタグの j5ik2o/ci を指す形は、`actions/review-thread-resolution/action.yml:80` と同じである。node は呼び出し側の `actions/setup-node` のものを使い、アクションでは入れない。 |
+| `actions/aislop-bootstrap-verify/action.yml`（新規） | composite アクション。**入力は持たない**。出力は `reason` の1つで、照合の CLI が `$GITHUB_OUTPUT` へ書く（`ok`・`copy-mismatch`・`pin-mismatch`・`fetch-failed`・`bad-pin`・`missing-file` など、赤の理由の種類）。照らすのは、いつも `$GITHUB_WORKSPACE/scripts/aislop-check-bootstrap.mjs` と `$GITHUB_WORKSPACE/scripts/aislop-check-pin.json` である。入力で照らす場所を変えられると、別のディレクトリに正しい写しと pin を置いて照合を通し、実際にはルートの写しを流す、ということができてしまう。`$GITHUB_ACTION_PATH/../../` で同じタグの j5ik2o/ci を指す形は、`actions/review-thread-resolution/action.yml:80` と同じである。node は呼び出し側の `actions/setup-node` のものを使い、アクションでは入れない。 |
 | `aislop/verify-bootstrap.mjs`（新規） | 照合の本体。下の「照合の決まり」を実装する。テストから呼べるよう、`verifyBootstrapCopy({ root, fetchCanonical })` と、終了コードを返す `runCli({ root, fetchImpl })` を export する。ファイルの入口は `try { process.exit(await runCli(...)) } catch { process.exit(1) }` の形にし、思わぬ例外でも 0 にならないようにする。取得の先（ホスト）を環境変数や引数で差し替える口は作らない。workflow の `env:` で別のホストへ向けられてしまうからである。 |
 | `aislop/verify-bootstrap.test.mjs`（新規） | 下の「テストの観点」。取得を差し替え、ネットワーク無しで走らせる。 |
 | `scripts/validate-workflows.sh:23` | いまの `node --test --test-reporter=spec aislop/check-aislop.test.mjs aislop/bootstrap.test.mjs`（#57 で入った）に、`aislop/verify-bootstrap.test.mjs` を足す。 |
-| `.github/workflows/validate.yml` | アクションを流すジョブを足す。j5ik2o/ci を `path: .shared-ci` へ checkout し、フィクスチャの呼び出し側（`tests/fixtures/aislop-caller/`：v7 の正本と同じ写しと、v7 の3つのハッシュを持つ pin）をワークスペースのルートの `scripts/` へ写してから、`uses: ./.shared-ci/actions/aislop-bootstrap-verify` で流す。`.shared-ci` へ checkout する形は `.github/workflows/review-thread-resolution.yml:110-118` と同じである。赤の場合も、写しを1行変えたフィクスチャに `continue-on-error: true` で流し、`steps.<id>.outcome == 'failure'` を確かめる。あわせて、CLI を直に流して出力に理由の文言（「写しが正本と違います」）があることも確かめる。outcome だけでは、raw の障害で落ちても通ってしまうからである。 |
+| `.github/workflows/validate.yml` | アクションを流すジョブを足す。j5ik2o/ci を `path: .shared-ci` へ checkout し、フィクスチャの呼び出し側（`tests/fixtures/aislop-caller/`：v7 の正本と同じ写しと、v7 の3つのハッシュを持つ pin）をワークスペースのルートの `scripts/` へ写してから、`uses: ./.shared-ci/actions/aislop-bootstrap-verify` で流す。`.shared-ci` へ checkout する形は `.github/workflows/review-thread-resolution.yml:110-118` と同じである。赤の場合も、写しを1行変えたフィクスチャに `continue-on-error: true` で流し、`steps.<id>.outcome == 'failure'` と、そのアクション自身の出力 `steps.<id>.outputs.reason == 'copy-mismatch'` の両方を確かめる。outcome だけでは、raw の障害で落ちても通ってしまうからである。別に CLI を流して理由を確かめる形は取らない。アクションが取得の障害で落ち、直後の CLI が取得に成功すると、両方が通ってしまうからである。 |
 | `aislop/README.md` | (1) 「How a caller repository adopts this」の4の pin の例に `bootstrap.mjs` のキーを足す。(2) 5に、checkout と setup-node の直後へ `uses:` の1ステップを置くことを足す。(3) 写しの照合の節を足す（何と照らすか、ref はタグに限ることと下限、手元には効かないこと、下の「限り」）。(4) Versioning の節に、照合を使う呼び出し側では ref にコミットや枝を書けないことを足す。 |
 | `aislop/bootstrap.mjs:15` の注釈 | 「タグ（またはコミット）」を「タグ」に直す。照合と食い違う案内を残さないためである。注釈だけの変更で、すでにある呼び出し側には響かない。呼び出し側は自分の pin.ref（v6・v7）の正本と比べるので、v8 の bootstrap.mjs が変わっても照合は通る。 |
 
@@ -123,6 +123,8 @@ runs:
 8. pin の3つの値が、それぞれの正本と違えば赤。理由にはキーの名前と、両方のハッシュを出す。
 9. どれも通れば、ref と3つの正本のハッシュを出して終了コード 0。
 
+赤でも緑でも、`$GITHUB_OUTPUT` があればそこへ `reason=<種類>` を書く。テストとアクションの確かめで、赤の理由を文言ではなく種類で見分けるためである。
+
 ハッシュは node の `crypto` で取る。`shasum` と `sha256sum` の違いや jq の有無に左右されない。
 
 ### 新しいタグ
@@ -139,7 +141,7 @@ runs:
       - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8
 ```
 
-前に置く理由：依存を入れると、lifecycle script（`postinstall`・`prepare`、依存の install script を含む）が流れる。そうした script は `$GITHUB_ENV` へ `NODE_OPTIONS=--import …` を書いたり、`$GITHUB_PATH` へ偽の `node` を置いたりして、後のステップの node を乗っ取れる（GitHub Actions の一般的な振る舞い。ここでは試していない）。依存の install script によるものなら、lockfile の差分の中に隠れる。
+前に置く理由：依存を入れると、lifecycle script（`postinstall`・`prepare`、依存の install script を含む）が流れる。そうした script は、`$GITHUB_PATH` へ偽の `node` のあるディレクトリを足して、後のステップの node を乗っ取れる（GitHub Actions の一般的な振る舞い。ここでは試していない）。`$GITHUB_ENV` から `NODE_OPTIONS` を設定することは GitHub Actions が禁じているので、その道は無い。依存の install script によるものなら、lockfile の差分の中に隠れる。照合を前に置いても、照合の後に流れる依存のコードは止められない（下の「限り」）。
 
 takt-dash の例（`.github/workflows/ci.yml:73-75` の `done` のジョブ）。`make done` や `pip install` より前に置く：
 
@@ -193,6 +195,7 @@ takt-dash の例（`.github/workflows/ci.yml:73-75` の `done` のジョブ）�
 - 写しを流すステップに `working-directory:` を付けるか、ジョブの `defaults.run.working-directory` を変えて、ルート以外の `scripts/` の写しを流す。照合が照らすのはルートの写しだけである。
 - package.json の `check:aislop` を書き換えて、写しを呼ばなくする。
 - 照合より前に、依存を入れるステップやリポジトリのコードを流すステップを置く（上の「前に置く理由」）。
+- 照合の**後**に流れる依存のコード（`npm ci` の install script など）が、ワークスペースの写しや pin やキャッシュを書き換える。照合が保証するのは「checkout した時点の写しと pin が正本と同じ」ことまでで、その後に流れるコードは止められない。aislop の本体も同じく `node_modules` にあり、依存を入れた後は、依存のコードが写しを流す node ごと乗っ取れる。照合を写しの直前にもう一度置いても、`$GITHUB_PATH` で照合の node を差し替えられるので、守りにはならない。依存を入れた後の振る舞いは、下の「#52 の外の、同じ形の穴」と同じ扱いとする。
 - pin.ref を、下限以上の別の実在するタグへ変える。ただし写しと pin の3つの値は、そのタグの正本と同じでなければならない。
 - j5ik2o/ci の側で `aislop-check-*` のタグを動かす、またはマージしていないコミットに置く。j5ik2o/ci には rulesets が無く（`[]`）、main もブランチ保護されていない。タグを動かさない決まり（README の Versioning）は運用の決まりで、仕組みでは強制されていない。push の権限があれば、どちらもできる（試していない）。
 
@@ -267,7 +270,8 @@ takt-dash の例（`.github/workflows/ci.yml:73-75` の `done` のジョブ）�
 
 ### アクション
 
-- アクションの緑と赤は、上の `validate.yml` のジョブで確かめる（`uses: ./.shared-ci/...` の形）。赤は outcome と、CLI の出力の理由の文言の両方で確かめる。
+- アクションの緑と赤は、上の `validate.yml` のジョブで確かめる（`uses: ./.shared-ci/...` の形）。赤は outcome と、そのアクション自身の出力 `reason` の両方で確かめる。
+- 照合の決まりの各ケースで、`$GITHUB_OUTPUT` に書かれる `reason` の種類も確かめる。
 - 20件が使う `uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8` の呼び方は、`aislop-check-v8` を置くまで流せない（`uses:` に式は書けず、タグの前には指す先が無い）。そのため、配る最初の1件（takt-dash）の PR で、この呼び方の緑を確かめてから、残りの19件へ配る。あわせてその PR で、写しを1行変えたコミットを一度 push して赤になることを確かめ、そのコミットは戻す。
 - `npm run check:aislop` の手元の振る舞いは変えない。手元の写しの改ざんを拾わないのは設計どおりで、テストでは確かめない。
 

@@ -1,0 +1,21 @@
+name: Aislop Bootstrap Verify
+description: Verify the caller bootstrap copy against the canonical files.
+outputs:
+  reason:
+    description: Verification reason.
+    value: ${{ steps.verify.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      run: |
+        status=0
+        node "$GITHUB_ACTION_PATH/../../aislop/verify-bootstrap.mjs" "$GITHUB_WORKSPACE" || status=$?
+        if [ "$status" -ne 0 ]; then
+        exit "$status"
+        fi
+        if ! grep -qx "reason=ok" "$GITHUB_OUTPUT"; then
+        echo "verify-bootstrap did not write reason=ok" >&2
+        exit 1
+        fi

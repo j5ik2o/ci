@@ -1,0 +1,1032 @@
+/**
+ * 呼び出し側の写しの照合（aislop/verify-bootstrap.mjs、issue #52）のテスト。
+ * 決まりは docs/design/issue-52.md の「照合の決まり」と「テストの観点」に従う。
+ * bootstrap.test.mjs と同じく j5ik2o/ci の中だけで回し、呼び出し側へは配らない。
+ *
+ * 正本はテストの中で作るバイト列で、取得はすべて偽物へ差し替える。本物の
+ * GitHub は呼ばない。
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.dirname(here);
+const CLI_PATH = path.join(here, "verify-bootstrap.mjs");
+const PRELOAD_URL = pathToFileURL(
+  path.join(here, "fixtures", "verify-bootstrap-fake-fetch.mjs"),
+).href;
+const ACTION_DIR = path.join(repoRoot, "actions", "aislop-bootstrap-verify");
+const CALLER_FIXTURE = path.join(repoRoot, "tests", "fixtures", "aislop-caller");
+
+const NAMES = ["bootstrap.mjs", "check-aislop.mjs", "check-aislop.test.mjs"];
+const REF = "aislop-check-v7";
+
+// 静的な import にすると、本体が無いときにファイル全体が1件の読み込み失敗に
+// まとまる。ケースごとの赤が見えるよう、各テストで読み込む。
+const load = () => import("./verify-bootstrap.mjs");
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+const urlOf = (ref, name) =>
+  `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/${ref}/aislop/${name}`;
+
+const canonicalFor = (ref) =>
+  Object.fromEntries(
+    NAMES.map((name) => [
+      name,
+      Buffer.from(`// ${ref} の正本 ${name}\nexport const REF = "${ref}";\n`),
+    ]),
+  );
+
+const pinFor = (ref, canonical = canonicalFor(ref)) => ({
+  ref,
+  files: Object.fromEntries(
+    NAMES.map((name) => [name, sha256(canonical[name])]),
+  ),
+});
+
+const withFile = (pin, name, value) => ({
+  ...pin,
+  files: { ...pin.files, [name]: value },
+});
+
+const appendLine = (bytes) =>
+  Buffer.concat([bytes, Buffer.from("// tampered\n")]);
+
+function tempDir(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), "aislop-verify-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const copyPath = (root) =>
+  path.join(root, "scripts", "aislop-check-bootstrap.mjs");
+const pinPath = (root) => path.join(root, "scripts", "aislop-check-pin.json");
+
+/**
+ * 呼び出し側のルートを作る。省いた写しと pin は ref の正本と一致する内容に
+ * なる。null を渡すとそのファイルを置かない。pin は、オブジェクトなら JSON に
+ * して、文字列と Buffer はそのまま書く。
+ */
+function makeCaller(t, { ref = REF, copy, pin } = {}) {
+  const root = tempDir(t);
+  mkdirSync(path.join(root, "scripts"));
+  const copyBytes =
+    copy === undefined ? canonicalFor(ref)["bootstrap.mjs"] : copy;
+  const pinValue = pin === undefined ? pinFor(ref) : pin;
+  if (copyBytes !== null) writeFileSync(copyPath(root), copyBytes);
+  if (pinValue !== null) {
+    const raw = typeof pinValue === "string" || Buffer.isBuffer(pinValue);
+    writeFileSync(
+      pinPath(root),
+      raw ? pinValue : `${JSON.stringify(pinValue, null, 2)}\n`,
+    );
+  }
+  return root;
+}
+
+/**
+ * 偽の fetch。refs に挙げた版の正本を、設計の URL でだけ返す。intercept が
+ * undefined 以外を返せば、それを応答にする。
+ */
+function fakeFetch({ refs = [REF], intercept } = {}) {
+  const calls = [];
+  const bodies = new Map(
+    refs.flatMap((ref) =>
+      NAMES.map((name) => [urlOf(ref, name), canonicalFor(ref)[name]]),
+    ),
+  );
+  const fetchImpl = async (input, init) => {
+    const url = String(input?.url ?? input);
+    calls.push(url);
+    const replaced = await intercept?.(url, init);
+    if (replaced !== undefined) return replaced;
+    return bodies.has(url)
+      ? new Response(bodies.get(url), { status: 200 })
+      : new Response("not found", { status: 404 });
+  };
+  return { fetchImpl, calls };
+}
+
+/**
+ * どの ref の URL にも、渡された正本を返す偽の fetch。ref の形の確かめが無い
+ * 実装なら緑になる状況を作り、赤の原因を照合の側の決まりに絞る。
+ */
+function lenientFetch(canonical) {
+  return fakeFetch({
+    refs: [],
+    intercept: (url) =>
+      new Response(canonical[url.slice(url.lastIndexOf("/") + 1)], {
+        status: 200,
+      }),
+  });
+}
+
+const reasonLines = (outputPath) =>
+  readFileSync(outputPath, "utf8")
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("reason="));
+
+/**
+ * 環境変数、グローバルの fetch、標準出力と標準エラーを差し替えて body を流し、
+ * 終わったら戻す。グローバルの fetch は、渡した fetchImpl を使わない実装が
+ * 本物の GitHub を呼ばないように塞ぐ。値が undefined の環境変数は消す。
+ */
+async function isolated(env, body) {
+  const savedEnv = Object.fromEntries(
+    Object.keys(env).map((key) => [key, process.env[key]]),
+  );
+  const setEnv = (values) => {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  const savedFetch = globalThis.fetch;
+  const leaked = [];
+  const printed = [];
+  const restoreStreams = [process.stdout, process.stderr].map((stream) => {
+    const original = stream.write;
+    stream.write = function write(chunk, ...rest) {
+      // テストの報告は Buffer で流れるので、文字列だけを拾う。
+      if (typeof chunk === "string") printed.push(chunk);
+      return original.call(this, chunk, ...rest);
+    };
+    return () => {
+      stream.write = original;
+    };
+  });
+  setEnv(env);
+  globalThis.fetch = async (input) => {
+    leaked.push(String(input?.url ?? input));
+    throw new Error("テストからは本物の取得をしない");
+  };
+  try {
+    const value = await body();
+    assert.deepEqual(leaked, [], "渡した fetchImpl ではない取得を呼んだ");
+    return { value, log: printed.join("") };
+  } finally {
+    globalThis.fetch = savedFetch;
+    for (const restore of restoreStreams) restore();
+    setEnv(savedEnv);
+  }
+}
+
+/** runCli を呼び、終了コードと、$GITHUB_OUTPUT の reason の行と、出力を返す。 */
+async function run(t, root, fetchImpl) {
+  const outputPath = path.join(tempDir(t), "github-output");
+  writeFileSync(outputPath, "");
+  const { value: code, log } = await isolated(
+    { GITHUB_OUTPUT: outputPath },
+    async () => {
+      const { runCli } = await load();
+      return await runCli({ root, fetchImpl });
+    },
+  );
+  return { code, reasons: reasonLines(outputPath), log };
+}
+
+function assertResult(result, code, reason, label = "") {
+  assert.deepEqual(
+    { code: result.code, reasons: result.reasons },
+    { code, reasons: [`reason=${reason}`] },
+    `${label}\n${result.log}`,
+  );
+}
+
+const assertGreen = (result, label) => assertResult(result, 0, "ok", label);
+const assertRed = (result, reason, label) =>
+  assertResult(result, 1, reason, label);
+
+function assertPrints(result, ...expected) {
+  for (const text of expected) {
+    assert.ok(
+      result.log.includes(text),
+      `出力に ${text} が無い:\n${result.log}`,
+    );
+  }
+}
+
+/** 取得の前に決まる赤。取得が1回も走らないことも確かめる。 */
+async function assertRedBeforeFetch(t, root, reason, label, canonical) {
+  const fake = lenientFetch(canonical ?? canonicalFor(REF));
+  const result = await run(t, root, fake.fetchImpl);
+  assertRed(result, reason, label);
+  assert.deepEqual(fake.calls, [], `${label}: 取得の前に赤にする`);
+  return result;
+}
+
+describe("照合の緑（#52）", () => {
+  for (const ref of ["aislop-check-v6", "aislop-check-v7"]) {
+    it(`写しも pin の3つの値も正本と一致すれば緑で、ref と3つの正本のハッシュを出す（${ref}）`, async (t) => {
+      const root = makeCaller(t, { ref });
+      const result = await run(t, root, fakeFetch({ refs: [ref] }).fetchImpl);
+      assertGreen(result);
+      assertPrints(result, ref, ...Object.values(pinFor(ref).files));
+    });
+  }
+
+  it("版は数として比べ、2桁の版（aislop-check-v10）は下限以上として通す", async (t) => {
+    const ref = "aislop-check-v10";
+    const root = makeCaller(t, { ref });
+    assertGreen(await run(t, root, fakeFetch({ refs: [ref] }).fetchImpl));
+  });
+
+  it("取得に渡る URL は、3つとも refs/tags の形で、1回ずつである", async (t) => {
+    const fake = fakeFetch();
+    assertGreen(await run(t, makeCaller(t), fake.fetchImpl));
+    assert.deepEqual(
+      [...fake.calls].sort(),
+      NAMES.map((name) => urlOf(REF, name)).sort(),
+    );
+  });
+});
+
+/**
+ * verifyBootstrapCopy を、正本のバイト列を返す fetchCanonical で直に呼ぶ。
+ * 設計が決めていない結果の形（返り値か例外か）には依存せず、そのまま記録する。
+ */
+async function verifyDirectly(root) {
+  const urls = [];
+  const canonical = canonicalFor(REF);
+  const fetchCanonical = async (url) => {
+    urls.push(String(url));
+    return canonical[String(url).slice(String(url).lastIndexOf("/") + 1)];
+  };
+  const { value: outcome } = await isolated(
+    { GITHUB_OUTPUT: undefined },
+    async () => {
+      const { verifyBootstrapCopy } = await load();
+      assert.equal(typeof verifyBootstrapCopy, "function");
+      try {
+        return {
+          threw: false,
+          value: await verifyBootstrapCopy({ root, fetchCanonical }),
+        };
+      } catch (error) {
+        return { threw: true, value: error?.message };
+      }
+    },
+  );
+  return { outcome, urls };
+}
+
+describe("verifyBootstrapCopy を直に呼ぶ", () => {
+  it("fetchCanonical に3つの refs/tags の URL を渡し、緑では例外を投げない", async (t) => {
+    const { outcome, urls } = await verifyDirectly(makeCaller(t));
+    assert.equal(outcome.threw, false, String(outcome.value));
+    assert.deepEqual(
+      urls.sort(),
+      NAMES.map((name) => urlOf(REF, name)).sort(),
+    );
+  });
+
+  it("fetchCanonical が返すバイト列と照らし、違う写しは緑と別の結果になる", async (t) => {
+    const green = await verifyDirectly(makeCaller(t));
+    const copy = appendLine(canonicalFor(REF)["bootstrap.mjs"]);
+    const red = await verifyDirectly(makeCaller(t, { copy }));
+    assert.notDeepStrictEqual(red.outcome, green.outcome);
+  });
+
+  it("ref の形が違えば、fetchCanonical を呼ばない", async (t) => {
+    const root = makeCaller(t, { pin: { ...pinFor(REF), ref: "main" } });
+    const { urls } = await verifyDirectly(root);
+    assert.deepEqual(urls, []);
+  });
+});
+
+describe("写しの改ざん", () => {
+  const canonical = canonicalFor(REF);
+  const tampered = appendLine(canonical["bootstrap.mjs"]);
+
+  it("写しに1行足すと赤で、「写しが正本と違う」と両方のハッシュを出す", async (t) => {
+    const root = makeCaller(t, { copy: tampered });
+    const result = await run(t, root, fakeFetch().fetchImpl);
+    assertRed(result, "copy-mismatch");
+    assertPrints(
+      result,
+      "写しが正本と違う",
+      sha256(tampered),
+      sha256(canonical["bootstrap.mjs"]),
+    );
+  });
+
+  it("写しと pin の bootstrap.mjs を両方そろえて変えても、赤になる", async (t) => {
+    const root = makeCaller(t, {
+      copy: tampered,
+      pin: withFile(pinFor(REF), "bootstrap.mjs", sha256(tampered)),
+    });
+    const result = await run(t, root, fakeFetch().fetchImpl);
+    assertRed(result, "copy-mismatch");
+  });
+
+  it("改行を CRLF にした写しは赤（バイトで比べる）", async (t) => {
+    const crlf = Buffer.from(
+      canonical["bootstrap.mjs"].toString("utf8").replaceAll("\n", "\r\n"),
+    );
+    const root = makeCaller(t, { copy: crlf });
+    assertRed(await run(t, root, fakeFetch().fetchImpl), "copy-mismatch");
+  });
+
+  it("ref を v7 へ上げて写しが v6 のままなら赤", async (t) => {
+    const oldCopy = canonicalFor("aislop-check-v6")["bootstrap.mjs"];
+    for (const [label, pin] of [
+      ["pin の値は v7", pinFor(REF)],
+      ["pin の値は v6 のまま", { ...pinFor("aislop-check-v6"), ref: REF }],
+    ]) {
+      const root = makeCaller(t, { copy: oldCopy, pin });
+      const fake = fakeFetch({ refs: ["aislop-check-v6", REF] });
+      assertRed(await run(t, root, fake.fetchImpl), "copy-mismatch", label);
+    }
+  });
+});
+
+describe("pin の3つのキーの値", () => {
+  for (const name of NAMES) {
+    it(`pin の ${name} だけを変えると赤で、キーの名前と両方のハッシュを出す`, async (t) => {
+      const other = sha256(`改ざんした ${name}`);
+      const root = makeCaller(t, { pin: withFile(pinFor(REF), name, other) });
+      const result = await run(t, root, fakeFetch().fetchImpl);
+      assertRed(result, "pin-mismatch");
+      assertPrints(result, name, other, pinFor(REF).files[name]);
+    });
+  }
+
+  it("改ざんした検査を前もってキャッシュに置いても、pin の値は取り直した正本と比べる", async (t) => {
+    const tampered = Buffer.from("process.exit(0);\n");
+    const cacheRoot = tempDir(t);
+    for (const dir of [
+      path.join(cacheRoot, REF),
+      path.join(cacheRoot, "aislop-check", REF),
+    ]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "check-aislop.mjs"), tampered);
+    }
+    const root = makeCaller(t, {
+      pin: withFile(pinFor(REF), "check-aislop.mjs", sha256(tampered)),
+    });
+    const fake = fakeFetch();
+    const { value: result } = await isolated(
+      { AISLOP_CHECK_CACHE_DIR: cacheRoot, XDG_CACHE_HOME: cacheRoot },
+      () => run(t, root, fake.fetchImpl),
+    );
+    assertRed(result, "pin-mismatch");
+    assert.ok(fake.calls.includes(urlOf(REF, "check-aislop.mjs")));
+  });
+});
+
+describe("pin.files の形", () => {
+  const redPin = (t, pin, label) =>
+    assertRedBeforeFetch(t, makeCaller(t, { pin }), "bad-pin", label);
+
+  for (const name of NAMES) {
+    it(`pin に ${name} のキーが無いと赤`, async (t) => {
+      const pin = pinFor(REF);
+      delete pin.files[name];
+      await redPin(t, pin, name);
+    });
+  }
+
+  it("pin に知らないキーがあると赤", async (t) => {
+    await redPin(t, withFile(pinFor(REF), "extra.mjs", sha256("extra")), "extra");
+  });
+
+  it("pin の値が64桁の16進数でないと赤", async (t) => {
+    for (const name of NAMES) {
+      const good = pinFor(REF).files[name];
+      for (const [label, value] of [
+        ["63桁", good.slice(1)],
+        ["65桁", `${good}0`],
+        ["16進数でない文字", `g${good.slice(1)}`],
+        ["空文字", ""],
+        ["接頭辞つき", `sha256:${good}`],
+        ["末尾の改行", `${good}\n`],
+        ["数", 0],
+        ["null", null],
+        ["配列", [good]],
+      ]) {
+        await redPin(
+          t,
+          withFile(pinFor(REF), name, value),
+          `${name}: ${label}`,
+        );
+      }
+    }
+  });
+
+  it("pin の値が大文字の16進数だと赤で、「小文字で書くこと」を出す", async (t) => {
+    for (const name of NAMES) {
+      const upper = pinFor(REF).files[name].toUpperCase();
+      const result = await redPin(
+        t,
+        withFile(pinFor(REF), name, upper),
+        name,
+      );
+      assertPrints(result, "小文字で書くこと");
+    }
+  });
+
+  it("files が無いか、null・配列・文字列・数だと赤", async (t) => {
+    for (const files of [undefined, null, [], "bootstrap.mjs", 3]) {
+      await redPin(t, { ref: REF, files }, `files: ${JSON.stringify(files)}`);
+    }
+  });
+});
+
+describe("pin.ref の形と下限", () => {
+  // 写しと pin は、その ref の正本があれば一致する内容にする。
+  const redRef = (t, ref) => {
+    const canonical = canonicalFor(REF);
+    const root = makeCaller(t, { pin: { ...pinFor(REF, canonical), ref } });
+    return assertRedBeforeFetch(
+      t,
+      root,
+      "bad-pin",
+      `ref: ${JSON.stringify(ref)}`,
+      canonical,
+    );
+  };
+
+  it("ref が無いか、文字列でないと赤", async (t) => {
+    for (const ref of [undefined, null, 7, [REF], { name: REF }]) {
+      await redRef(t, ref);
+    }
+  });
+
+  it("ref が main・40桁の SHA・v0・枝の名前など、タグの形でないと赤", async (t) => {
+    for (const ref of [
+      "main",
+      "a1".repeat(20),
+      "aislop-check-v0",
+      "aislop-check-v07",
+      "aislop-check-canonical",
+      "v7",
+      "x-aislop-check-v7",
+      "aislop-check-v7-fix",
+      "aislop-check-v7.1",
+      "refs/tags/aislop-check-v7",
+      "aislop-check-v7/../aislop-check-v7",
+    ]) {
+      await redRef(t, ref);
+    }
+  });
+
+  it("ref に空白や改行が混じると赤", async (t) => {
+    for (const ref of [
+      ` ${REF}`,
+      `${REF} `,
+      `${REF}\n`,
+      `${REF}\r\n`,
+      `\n${REF}`,
+      "aislop-check-v\t7",
+      `main\n${REF}`,
+    ]) {
+      await redRef(t, ref);
+    }
+  });
+
+  it("下限より古い版（v1〜v5）へは、写しをその版にそろえても下げられない", async (t) => {
+    for (const version of [1, 2, 3, 4, 5]) {
+      const ref = `aislop-check-v${version}`;
+      await assertRedBeforeFetch(
+        t,
+        makeCaller(t, { ref }),
+        "bad-pin",
+        ref,
+        canonicalFor(ref),
+      );
+    }
+  });
+});
+
+describe("写しと pin のファイル", () => {
+  const redFile = (t, root, label) =>
+    assertRedBeforeFetch(t, root, "missing-file", label);
+
+  it("写しが無いと赤", async (t) => {
+    await redFile(t, makeCaller(t, { copy: null }), "写しが無い");
+  });
+
+  it("pin が無いと赤", async (t) => {
+    await redFile(t, makeCaller(t, { pin: null }), "pin が無い");
+  });
+
+  for (const [what, locate] of [
+    ["写し", copyPath],
+    ["pin", pinPath],
+  ]) {
+    it(`${what}がシンボリックリンクだと、指す先の中身が正しくても赤`, async (t) => {
+      const target = locate(makeCaller(t));
+      const root = makeCaller(t);
+      rmSync(locate(root));
+      symlinkSync(target, locate(root));
+      await redFile(t, root, `${what}がリンク`);
+    });
+
+    it(`${what}の場所が普通のファイルでない（ディレクトリ）と赤`, async (t) => {
+      const root = makeCaller(t);
+      rmSync(locate(root));
+      mkdirSync(locate(root));
+      await redFile(t, root, `${what}がディレクトリ`);
+    });
+  }
+
+  it("pin が JSON として壊れていると赤", async (t) => {
+    const broken = JSON.stringify(pinFor(REF)).slice(0, -1);
+    const root = makeCaller(t, { pin: broken });
+    await assertRedBeforeFetch(t, root, "bad-pin", "壊れた JSON");
+  });
+
+  it("pin が JSON でもオブジェクトでないと赤", async (t) => {
+    for (const text of ["null", "[]", JSON.stringify(REF), "7"]) {
+      const root = makeCaller(t, { pin: text });
+      await assertRedBeforeFetch(t, root, "bad-pin", text);
+    }
+  });
+
+  it("pin の先頭に BOM があると赤", async (t) => {
+    const withBom = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(JSON.stringify(pinFor(REF))),
+    ]);
+    const root = makeCaller(t, { pin: withBom });
+    await assertRedBeforeFetch(t, root, "bad-pin", "BOM");
+  });
+});
+
+describe("照合の順序（上から順に確かめる）", () => {
+  const tampered = appendLine(canonicalFor(REF)["bootstrap.mjs"]);
+  const wrongHash = sha256("別の中身");
+  const failLast = (url) =>
+    url === urlOf(REF, "check-aislop.test.mjs")
+      ? new Response("unavailable", { status: 503 })
+      : undefined;
+
+  it("ファイルの有無は pin の中身より先に確かめる", async (t) => {
+    const noCopy = makeCaller(t, { copy: null, pin: "{" });
+    await assertRedBeforeFetch(t, noCopy, "missing-file", "写しが無く pin が壊れた");
+    const linked = makeCaller(t, { pin: "{" });
+    const target = copyPath(makeCaller(t));
+    rmSync(copyPath(linked));
+    symlinkSync(target, copyPath(linked));
+    await assertRedBeforeFetch(t, linked, "missing-file", "写しがリンクで pin が壊れた");
+  });
+
+  it("取得の失敗は、写しの違いより先に赤にする", async (t) => {
+    const root = makeCaller(t, { copy: tampered });
+    const fake = fakeFetch({ intercept: failLast });
+    assertRed(await run(t, root, fake.fetchImpl), "fetch-failed");
+  });
+
+  it("取得の失敗は、pin の値の違いより先に赤にする", async (t) => {
+    const root = makeCaller(t, {
+      pin: withFile(pinFor(REF), "bootstrap.mjs", wrongHash),
+    });
+    const fake = fakeFetch({ intercept: failLast });
+    assertRed(await run(t, root, fake.fetchImpl), "fetch-failed");
+  });
+
+  it("写しの違いは、pin の値の違いより先に赤にする", async (t) => {
+    const root = makeCaller(t, {
+      copy: tampered,
+      pin: withFile(pinFor(REF), "check-aislop.mjs", wrongHash),
+    });
+    assertRed(await run(t, root, fakeFetch().fetchImpl), "copy-mismatch");
+  });
+});
+
+describe("取得の既定の実装", () => {
+  for (const status of [404, 429, 500, 503]) {
+    it(`HTTP ${status} は赤で、URL と状態を出す`, async (t) => {
+      for (const name of NAMES) {
+        const url = urlOf(REF, name);
+        const fake = fakeFetch({
+          intercept: (requested) =>
+            requested === url ? new Response("error", { status }) : undefined,
+        });
+        const result = await run(t, makeCaller(t), fake.fetchImpl);
+        assertRed(result, "fetch-failed", name);
+        assertPrints(result, url);
+        // ハッシュの中の数字の並びを、状態と取り違えない。
+        assert.match(
+          result.log,
+          new RegExp(`(?<![0-9a-f])${status}(?![0-9a-f])`),
+        );
+      }
+    });
+  }
+
+  it("200 以外は、2xx で中身が正しくても赤", async (t) => {
+    for (const status of [201, 203, 206]) {
+      const canonical = canonicalFor(REF);
+      const fake = fakeFetch({
+        intercept: (url) =>
+          new Response(canonical[url.slice(url.lastIndexOf("/") + 1)], {
+            status,
+          }),
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl);
+      assertRed(result, "fetch-failed", `HTTP ${status}`);
+    }
+  });
+
+  it("本文が空なら、ハッシュが合わず赤", async (t) => {
+    const fake = fakeFetch({
+      intercept: () => new Response("", { status: 200 }),
+    });
+    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "copy-mismatch");
+  });
+
+  it("ネットワークの例外は赤", async (t) => {
+    const fake = fakeFetch({
+      intercept: () => {
+        throw new TypeError("fetch failed");
+      },
+    });
+    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "fetch-failed");
+  });
+
+  it("本文の受信の途中で失敗しても赤", async (t) => {
+    const fake = fakeFetch({
+      intercept: () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError("terminated"));
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "fetch-failed");
+  });
+
+  it("失敗した取得は再試行しない", async (t) => {
+    const failed = new Set();
+    const fake = fakeFetch({
+      intercept: (url) => {
+        if (failed.has(url)) return undefined;
+        failed.add(url);
+        return new Response("unavailable", { status: 503 });
+      },
+    });
+    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "fetch-failed");
+    assert.equal(
+      new Set(fake.calls).size,
+      fake.calls.length,
+      `同じ URL を2回呼んだ: ${fake.calls.join(" ")}`,
+    );
+  });
+
+  it("結果を持ち越さず、毎回3つの正本を取り直す", async (t) => {
+    const root = makeCaller(t);
+    const first = fakeFetch();
+    assertGreen(await run(t, root, first.fetchImpl), "1回目");
+    const second = fakeFetch();
+    assertGreen(await run(t, root, second.fetchImpl), "2回目");
+    assert.equal(first.calls.length, 3);
+    assert.equal(second.calls.length, 3);
+    const gone = fakeFetch({ refs: [] });
+    assertRed(await run(t, root, gone.fetchImpl), "fetch-failed", "3回目");
+  });
+
+  it(
+    "1回の取得は60秒で打ち切って赤にし、待ち続けない",
+    { timeout: 30_000 },
+    async (t) => {
+      // 時計を進めて制限時間を縮める。AbortSignal.timeout は偽の時計に
+      // 従わないので、同じ振る舞いを setTimeout で作って差し替える。
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.mock.method(AbortSignal, "timeout", (ms) => {
+        const controller = new AbortController();
+        setTimeout(
+          () =>
+            controller.abort(new DOMException("timed out", "TimeoutError")),
+          ms,
+        );
+        return controller.signal;
+      });
+      // setImmediate と Date は偽物にしていないので、実時間で待てる。
+      const turn = () => new Promise((resolve) => setImmediate(resolve));
+      const waitFor = async (condition, message) => {
+        const deadline = Date.now() + 5_000;
+        while (!condition()) {
+          assert.ok(Date.now() < deadline, message);
+          await turn();
+        }
+      };
+      let release;
+      const fake = fakeFetch({
+        intercept: (url, init) =>
+          url === urlOf(REF, "check-aislop.mjs")
+            ? new Promise((_, reject) => {
+                release = reject;
+                init?.signal?.addEventListener("abort", () =>
+                  reject(init.signal.reason),
+                );
+              })
+            : undefined,
+      });
+      let settled;
+      const pending = run(t, makeCaller(t), fake.fetchImpl).then(
+        (result) => {
+          settled = { result };
+        },
+        (error) => {
+          settled = { error };
+        },
+      );
+      try {
+        await waitFor(() => release || settled, "取得が始まらない");
+        if (settled?.error) throw settled.error;
+        t.mock.timers.tick(59_999);
+        const watchUntil = Date.now() + 50;
+        while (Date.now() < watchUntil) await turn();
+        assert.equal(settled, undefined, "60秒より前に打ち切った");
+        t.mock.timers.tick(1);
+        await waitFor(() => settled, "60秒を過ぎても待ち続けている");
+        if (settled.error) throw settled.error;
+        assertRed(settled.result, "fetch-failed");
+      } finally {
+        release?.(new Error("テストの後始末"));
+        await pending;
+      }
+    },
+  );
+});
+
+describe("runCli の終了コード", () => {
+  it("取得が Error でない値を投げても 1 を返す", async (t) => {
+    for (const thrown of ["boom", undefined, null, 0]) {
+      const fake = fakeFetch({
+        intercept: () => {
+          throw thrown;
+        },
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl);
+      assert.equal(result.code, 1, `throw ${String(thrown)}`);
+      assert.ok(!result.reasons.includes("reason=ok"));
+    }
+  });
+
+  it("取得が応答でない値を返しても 1 を返す", async (t) => {
+    for (const value of [null, {}]) {
+      const fake = fakeFetch({ intercept: () => value });
+      const result = await run(t, makeCaller(t), fake.fetchImpl);
+      assert.equal(result.code, 1, JSON.stringify(value));
+      assert.ok(!result.reasons.includes("reason=ok"));
+    }
+  });
+
+  it("$GITHUB_OUTPUT へ書けないという思わぬ失敗でも、0 を返さず 1 を返す", async (t) => {
+    const root = makeCaller(t);
+    const { value: code } = await isolated(
+      { GITHUB_OUTPUT: tempDir(t) },
+      async () => {
+        const { runCli } = await load();
+        return await runCli({ root, fetchImpl: fakeFetch().fetchImpl });
+      },
+    );
+    assert.equal(code, 1);
+  });
+
+  it("$GITHUB_OUTPUT が無くても、緑は 0、赤は 1 を返す", async (t) => {
+    const green = makeCaller(t);
+    const red = makeCaller(t, { copy: null });
+    const { value: codes } = await isolated(
+      { GITHUB_OUTPUT: undefined },
+      async () => {
+        const { runCli } = await load();
+        const { fetchImpl } = fakeFetch();
+        return [
+          await runCli({ root: green, fetchImpl }),
+          await runCli({ root: red, fetchImpl }),
+        ];
+      },
+    );
+    assert.deepEqual(codes, [0, 1]);
+  });
+});
+
+/**
+ * 子プロセスの照合へ渡す環境と、取得の記録を作る。取得は
+ * fixtures/verify-bootstrap-fake-fetch.mjs が返す。
+ */
+function childSetup(t, { status = 200, throwNull = false } = {}) {
+  const dir = tempDir(t);
+  const log = path.join(dir, "fetched-urls");
+  const outputPath = path.join(dir, "github-output");
+  const planPath = path.join(dir, "fetch-plan.json");
+  const canonical = canonicalFor(REF);
+  const responses = Object.fromEntries(
+    NAMES.map((name) => [
+      urlOf(REF, name),
+      { status, body: canonical[name].toString("base64") },
+    ]),
+  );
+  writeFileSync(log, "");
+  writeFileSync(outputPath, "");
+  writeFileSync(planPath, JSON.stringify({ log, responses, throwNull }));
+  return {
+    cwd: dir,
+    env: {
+      ...process.env,
+      GITHUB_OUTPUT: outputPath,
+      VERIFY_BOOTSTRAP_FAKE_FETCH: planPath,
+    },
+    outcome: (child) => ({
+      code: child.status,
+      reasons: reasonLines(outputPath),
+      log: `${child.stdout}${child.stderr}`,
+    }),
+    fetched: () => readFileSync(log, "utf8").split("\n").filter(Boolean),
+  };
+}
+
+function runChild(t, root, { cliPath = CLI_PATH, ...options } = {}) {
+  const setup = childSetup(t, options);
+  // 作業ディレクトリは呼び出し側の外に置き、引数のルートを照らすことを確かめる。
+  const child = spawnSync(
+    process.execPath,
+    ["--import", PRELOAD_URL, cliPath, root],
+    { cwd: setup.cwd, env: setup.env, encoding: "utf8", timeout: 30_000 },
+  );
+  return { ...setup.outcome(child), fetched: setup.fetched() };
+}
+
+describe("CLI を子プロセスで流す", () => {
+  const tampered = appendLine(canonicalFor(REF)["bootstrap.mjs"]);
+
+  for (const [label, options, reason] of [
+    ["pin が無い", { pin: null }, "missing-file"],
+    ["ref の形が違う", { pin: { ...pinFor(REF), ref: "main" } }, "bad-pin"],
+    ["写しが無い", { copy: null }, "missing-file"],
+  ]) {
+    it(`取得の前に決まる赤は 1（${label}）`, (t) => {
+      const result = runChild(t, makeCaller(t, options));
+      assertRed(result, reason);
+      assert.deepEqual(result.fetched, []);
+    });
+  }
+
+  it("緑は 0 で、取得は設計の3つの URL である", (t) => {
+    const result = runChild(t, makeCaller(t));
+    assertGreen(result);
+    assert.deepEqual(
+      result.fetched.sort(),
+      NAMES.map((name) => urlOf(REF, name)).sort(),
+    );
+  });
+
+  it("写しを1行変えると 1", (t) => {
+    const result = runChild(t, makeCaller(t, { copy: tampered }));
+    assertRed(result, "copy-mismatch");
+  });
+
+  it("取得の HTTP の失敗は 1", (t) => {
+    const result = runChild(t, makeCaller(t), { status: 503 });
+    assertRed(result, "fetch-failed");
+  });
+
+  it("取得が Error でない値を投げても 1", (t) => {
+    const result = runChild(t, makeCaller(t), { throwNull: true });
+    assert.equal(result.code, 1, result.log);
+    assert.ok(result.fetched.length > 0, "取得まで進んでいない");
+    assert.ok(!result.reasons.includes("reason=ok"));
+  });
+
+  it("シンボリックリンクを通した起動でも、照合を飛ばして 0 にならない", (t) => {
+    const link = path.join(tempDir(t), "aislop-link");
+    symlinkSync(here, link, "dir");
+    const result = runChild(t, makeCaller(t, { copy: tampered }), {
+      cliPath: path.join(link, "verify-bootstrap.mjs"),
+    });
+    assertRed(result, "copy-mismatch");
+  });
+});
+
+const readAction = () =>
+  readFileSync(path.join(ACTION_DIR, "action.yml"), "utf8");
+
+/** action.yml の唯一の run: の中身を取り出す（1行の形と、| のブロックの形）。 */
+function actionRunScript(yaml) {
+  const lines = yaml.split("\n");
+  const found = lines.flatMap((line, index) => {
+    const match = /^(\s*(?:-\s+)?)run:\s*(.*)$/.exec(line);
+    return match ? [{ index, indent: match[1].length, value: match[2] }] : [];
+  });
+  assert.equal(found.length, 1, "run: のステップは1つ");
+  const [{ index, indent, value }] = found;
+  if (!/^[|>][+-]?$/.test(value)) return value;
+  const block = [];
+  for (const line of lines.slice(index + 1)) {
+    if (line.trim() !== "" && line.search(/\S/) <= indent) break;
+    block.push(line.trim());
+  }
+  return block.join("\n");
+}
+
+describe("アクション actions/aislop-bootstrap-verify", () => {
+  it("入力を持たない", () => {
+    assert.doesNotMatch(readAction(), /^inputs\s*:/m);
+  });
+
+  it("出力 reason を、照合を流すステップの出力から返す", () => {
+    const yaml = readAction();
+    assert.match(yaml, /^outputs\s*:/m);
+    const wired =
+      /^\s+reason\s*:[\s\S]*?value\s*:\s*["']?\$\{\{\s*steps\.([\w-]+)\.outputs\.reason\s*\}\}/m.exec(
+        yaml,
+      );
+    assert.ok(wired, "outputs.reason.value がステップの出力 reason を指していない");
+    assert.match(yaml, new RegExp(`\\bid\\s*:\\s*["']?${wired[1]}\\b`));
+  });
+
+  /**
+   * action.yml の run を、runner の `shell: bash` と同じオプションで流す。
+   * 取得は偽の fetch が返すので、本物の GitHub は呼ばない。
+   */
+  const runActionStep = (t, { actionPath = ACTION_DIR, workspace }) => {
+    const script = actionRunScript(readAction());
+    const setup = childSetup(t);
+    const child = spawnSync(
+      "bash",
+      ["--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+      {
+        cwd: setup.cwd,
+        env: {
+          ...setup.env,
+          PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
+          NODE_OPTIONS: `--import=${PRELOAD_URL}`,
+          GITHUB_ACTION_PATH: actionPath,
+          GITHUB_WORKSPACE: workspace,
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    return setup.outcome(child);
+  };
+
+  for (const [label, options, code, reason] of [
+    ["緑", {}, 0, "ok"],
+    [
+      "写しを1行変えた赤",
+      { copy: appendLine(canonicalFor(REF)["bootstrap.mjs"]) },
+      1,
+      "copy-mismatch",
+    ],
+    ["pin が無い赤", { pin: null }, 1, "missing-file"],
+  ]) {
+    it(`run のステップは、ワークスペースのルートを照らして reason を書く（${label}）`, (t) => {
+      const result = runActionStep(t, { workspace: makeCaller(t, options) });
+      assertResult(result, code, reason);
+    });
+  }
+
+  it("照合の本体が reason を書かずに 0 で終わっても、run のステップは失敗する", (t) => {
+    // 入口の判定が外れた本体のように、照合せず何も書かずに 0 で終わる本体を、
+    // GITHUB_ACTION_PATH から見える場所へ置く。
+    const tree = tempDir(t);
+    mkdirSync(path.join(tree, "aislop"));
+    const ran = path.join(tree, "silent-verifier-ran");
+    writeFileSync(
+      path.join(tree, "aislop", "verify-bootstrap.mjs"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(ran)}, "");\n`,
+    );
+    const actionPath = path.join(tree, "actions", "aislop-bootstrap-verify");
+    mkdirSync(actionPath, { recursive: true });
+    const result = runActionStep(t, { actionPath, workspace: makeCaller(t) });
+    // 本体が見つからないなどの別の失敗を、赤と取り違えない。
+    assert.ok(existsSync(ran), `差し替えた本体が走っていない:\n${result.log}`);
+    assert.ok(!result.reasons.includes("reason=ok"));
+    assert.ok(
+      Number.isInteger(result.code) && result.code !== 0,
+      `reason=ok が無いのに、ステップが終了コード ${result.code} で通った:\n${result.log}`,
+    );
+  });
+});
+
+describe("固定例 tests/fixtures/aislop-caller（validate.yml のジョブが使う）", () => {
+  it("v7 の pin で、写しは pin の bootstrap.mjs のハッシュと一致する", () => {
+    const copy = readFileSync(copyPath(CALLER_FIXTURE));
+    const pin = JSON.parse(readFileSync(pinPath(CALLER_FIXTURE), "utf8"));
+    assert.equal(pin.ref, "aislop-check-v7");
+    assert.deepEqual(Object.keys(pin.files).sort(), [...NAMES].sort());
+    assert.equal(sha256(copy), pin.files["bootstrap.mjs"]);
+  });
+});

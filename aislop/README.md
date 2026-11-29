@@ -26,6 +26,12 @@ anti-empty-pass checks below are mandatory, distribution is canonical
 - `bootstrap.test.mjs` — the bootstrap's own tests (`node --test`). These
   run only inside this repository; callers do not copy them and the pin
   does not cover them.
+- `verify-bootstrap.mjs` — the check of the caller's copy and pin against
+  the canonical files (issue #52). It runs outside the copy, from the
+  shared action `actions/aislop-bootstrap-verify`; see
+  [Verifying the caller's copy](#verifying-the-callers-copy-issue-52).
+- `verify-bootstrap.test.mjs` — its tests (`node --test`). They replace the
+  fetch and need no network.
 - `fixtures/aislop-accepted.json` — a minimal accepted list so the shape
   tests can run inside this repository.
 
@@ -66,12 +72,16 @@ all disappear is treated as suspected-stopped rather than fixed.
    `missingToolsAllowed` (each entry with the reason the tool is not
    installed), and your accepted findings grouped by reason.
 4. Write `scripts/aislop-check-pin.json` with the canonical ref and the
-   SHA-256 of the two canonical files at that ref:
+   SHA-256 of the three canonical files at that ref. The ref must be an
+   `aislop-check-v<N>` tag with N of 6 or more. All three keys are
+   required; the copy itself reads only the last two, and the verify step
+   (step 6) checks all three:
 
    ```json
    {
-     "ref": "aislop-check-v1",
+     "ref": "aislop-check-v8",
      "files": {
+       "bootstrap.mjs": "<sha256>",
        "check-aislop.mjs": "<sha256>",
        "check-aislop.test.mjs": "<sha256>"
      }
@@ -84,6 +94,29 @@ all disappear is treated as suspected-stopped rather than fixed.
    "check:aislop": "node scripts/aislop-check-bootstrap.mjs check",
    "test:aislop": "node scripts/aislop-check-bootstrap.mjs test"
    ```
+
+6. In every CI job that runs the copy, add the verify step directly after
+   `actions/checkout` and `actions/setup-node`, before any step that
+   installs dependencies (`npm ci`, `pnpm install`, `pip install`, a mise
+   install) or runs repository code (`make`, scripts):
+
+   ```yaml
+         - uses: actions/checkout@v6
+         - uses: actions/setup-node@v4
+           with:
+             node-version: 22
+         - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8
+         - run: npm ci
+   ```
+
+   The action has no inputs. It always checks
+   `$GITHUB_WORKSPACE/scripts/aislop-check-bootstrap.mjs` and
+   `$GITHUB_WORKSPACE/scripts/aislop-check-pin.json`, and uses the node
+   that `actions/setup-node` installed. One step before both
+   `check:aislop` and `test:aislop` is enough. A matrix that runs the copy
+   many times can verify once in a separate job and connect the matrix to
+   it with `needs:`. Make sure the job with the step feeds the
+   repository's required status check.
 
 The bootstrap downloads the two files from
 `raw.githubusercontent.com/j5ik2o/ci/<ref>/aislop/...` (this repository is
@@ -113,6 +146,87 @@ bootstrap revision may still have a cache at `.aislop-check/<ref>/` in
 the repository root or under `node_modules/.aislop-check/`; both are
 unused now, and the repository-root one should be deleted, because it
 sits inside the scan's scope and its files will fail the check.
+
+## Verifying the caller's copy (issue #52)
+
+The copy checks the two files it fetches, but nothing inside the copy can
+check the copy itself: whoever edits the copy can also edit that check.
+So the check runs outside the copy, in
+`actions/aislop-bootstrap-verify`, and compares against the canonical
+files of this repository rather than against the caller's pin. A pin
+can be changed in the same pull request as the copy; the canonical files
+at a tag cannot.
+
+The check runs these steps in order and stops at the first failure:
+
+1. `scripts/aislop-check-bootstrap.mjs` and `scripts/aislop-check-pin.json`
+   exist at the workspace root as regular files (not symbolic links).
+2. The pin is UTF-8 JSON without a BOM, and is an object.
+3. `pin.ref` matches `^aislop-check-v([1-9][0-9]*)$` and N is 6 or more.
+   Branch names, `main`, and commit SHAs are rejected.
+4. `pin.files` is an object with exactly the keys `bootstrap.mjs`,
+   `check-aislop.mjs`, and `check-aislop.test.mjs`, each a 64-digit
+   lowercase hex SHA-256.
+5. The three canonical files are fetched from
+   `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<name>`.
+   The `refs/tags/` form resolves only tags; a bare name would also
+   resolve a branch of the same name. Each fetch has a 60 s timeout. There
+   is no retry and no cache.
+6. The copy's SHA-256 equals the canonical `bootstrap.mjs`.
+7. Each of the three pin values equals the SHA-256 of its canonical file.
+
+On success the check prints the ref and the three canonical hashes and
+exits 0. On failure it prints the cause and exits 1. Either way it
+writes `reason=<kind>` to `$GITHUB_OUTPUT`, and the action returns it as
+the output `reason`:
+
+| `reason` | When |
+|---|---|
+| `ok` | Every step passed. |
+| `missing-file` | The copy or the pin is absent, is a symbolic link, or is not a regular file (for example a directory). |
+| `bad-pin` | The pin has a BOM, is not valid JSON, or is not an object; `ref` is absent, not a string, not of the tag form, contains whitespace, or is below v6; `files` is not an object, has a missing or unknown key, or has a value that is not 64 lowercase hex digits (uppercase hex gets a message asking for lowercase). |
+| `fetch-failed` | A fetch returned any status other than 200 (other 2xx included), threw a network error, failed while reading the body, or took more than 60 s. An unexpected error, such as a file that cannot be read, is also reported as `fetch-failed`. |
+| `copy-mismatch` | The copy differs from the canonical `bootstrap.mjs`. The message shows both hashes. An empty fetched body ends here too. |
+| `pin-mismatch` | A pin value differs from its canonical file. The message names the key and shows both hashes. |
+
+A `fetch-failed` caused by an outage or rate limit of
+raw.githubusercontent.com is fixed by re-running the job, not by removing
+the step.
+
+The `uses:` tag and `pin.ref` move separately. The action compares
+against the canonical files of `pin.ref`, not of its own tag, so a
+caller on v6 or v7 can use `@aislop-check-v8` without changing its copy
+or pin.
+
+The check does not run locally: `npm run check:aislop` behaves as before.
+A check inside the caller's repository could be removed in the same pull
+request as the copy, so the gate is in CI. To get the same result by
+hand, clone this repository and run
+`node aislop/verify-bootstrap.mjs <caller root>`.
+
+### Limits
+
+The check makes tampering easier to see. It does not make it impossible.
+
+- It proves only that the copy and pin at the workspace root equal the
+  canonical files of `pin.ref` at the moment the step runs. Code that runs
+  after it is out of scope: a dependency's install script run by `npm ci`
+  can rewrite the copy, the pin, or the cache, or replace the `node` that
+  later steps use. A second check just before the copy would not help,
+  because that code can replace the check's `node` too.
+- A pull request in the caller repository can switch the check off with
+  a small diff: delete the step, add `if: false` or
+  `continue-on-error: true` to it, replace the `uses:` ref (`@main`, a
+  branch, a commit SHA), or drop its job from the `needs` of the required
+  check. It can also move dependency installs before the step, run a copy
+  outside the root with `working-directory:`, or change `check:aislop`
+  so it no longer calls the copy. Every one of these is visible in the
+  diff, but no caller requires an approving review today, so nothing
+  stops it from merging once the status checks are green.
+- `pin.ref` can be moved to another existing tag of v6 or later, as long
+  as the copy and all three pin values match that tag.
+- The aislop package in `node_modules` and `scripts/aislop-accepted.json`
+  are the caller's own and are not checked.
 
 ## Timeouts (issue #20)
 
@@ -161,15 +275,33 @@ engine is treated as stopped-without-verified-absence and fails.
 
 Canonical changes land on `main` through a pull request, then a new tag
 (`aislop-check-v2`, `aislop-check-v3`, ...) is placed on the merge commit.
-Tags are never moved. A caller moves to a new version by updating
-`scripts/aislop-check-pin.json` (the ref and both hashes) in its own pull
-request, so every adoption is reviewed with the version it pins.
+Tags are never moved.
+
+- Before you create a tag, confirm that its commit is on `main`, for
+  example with `git merge-base --is-ancestor <SHA> origin/main` (decided
+  2026-11-29). The verify step trusts whatever a tag points to.
+- Ruleset 28325534 of this repository blocks updating and deleting
+  `aislop-check-*` tags. It does not block creating them, so the check
+  above is still needed.
+
+A caller moves to a new version by updating `scripts/aislop-check-pin.json`
+(the ref and all three hashes) and re-copying `bootstrap.mjs` from that
+tag in its own pull request, so every adoption is reviewed with the
+version it pins. With the verify step in place, the ref must be an
+`aislop-check-*` tag of v6 or later; a commit SHA or a branch name fails
+the check.
+
+`aislop-check-v8` changes only a comment in `bootstrap.mjs`, but the
+file's SHA-256 differs from v7. A caller that moves `pin.ref` to v8 must
+re-copy `bootstrap.mjs` from v8; callers that stay on v6 or v7 change
+nothing.
 
 ## Running the tests in this repository
 
 ```
 node --test aislop/check-aislop.test.mjs
 node --test aislop/bootstrap.test.mjs
+node --test aislop/verify-bootstrap.test.mjs
 ```
 
 The fixture accepted list is used by default. To run the same tests the

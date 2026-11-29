@@ -1,0 +1,8 @@
+{
+  "ref": "aislop-check-v7",
+  "files": {
+    "bootstrap.mjs": "dea8c8ecd3b0856c7b403d3891e82925d0e789b81d8d0289dd3e27ea5a977337",
+    "check-aislop.mjs": "e4d261ba7970e07f2e8c4c5f91bd8ed9d4b7762d5f21f15a0fed72fb92fe4437",
+    "check-aislop.test.mjs": "0af09dbe52df884a005cf1dc4fe334d626e4b36e9b184a18e5914d07c8ab6b22"
+  }
+}

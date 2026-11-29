@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -955,6 +956,32 @@ describe("アクション actions/aislop-bootstrap-verify", () => {
     assert.match(yaml, new RegExp(`\\bid\\s*:\\s*["']?${wired[1]}\\b`));
   });
 
+  /**
+   * action.yml の run を、runner の `shell: bash` と同じオプションで流す。
+   * 取得は偽の fetch が返すので、本物の GitHub は呼ばない。
+   */
+  const runActionStep = (t, { actionPath = ACTION_DIR, workspace }) => {
+    const script = actionRunScript(readAction());
+    const setup = childSetup(t);
+    const child = spawnSync(
+      "bash",
+      ["--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+      {
+        cwd: setup.cwd,
+        env: {
+          ...setup.env,
+          PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
+          NODE_OPTIONS: `--import=${PRELOAD_URL}`,
+          GITHUB_ACTION_PATH: actionPath,
+          GITHUB_WORKSPACE: workspace,
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
+    return setup.outcome(child);
+  };
+
   for (const [label, options, code, reason] of [
     ["緑", {}, 0, "ok"],
     [
@@ -966,23 +993,32 @@ describe("アクション actions/aislop-bootstrap-verify", () => {
     ["pin が無い赤", { pin: null }, 1, "missing-file"],
   ]) {
     it(`run のステップは、ワークスペースのルートを照らして reason を書く（${label}）`, (t) => {
-      const script = actionRunScript(readAction());
-      const setup = childSetup(t);
-      const child = spawnSync("bash", ["-c", script], {
-        cwd: setup.cwd,
-        env: {
-          ...setup.env,
-          PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`,
-          NODE_OPTIONS: `--import=${PRELOAD_URL}`,
-          GITHUB_ACTION_PATH: ACTION_DIR,
-          GITHUB_WORKSPACE: makeCaller(t, options),
-        },
-        encoding: "utf8",
-        timeout: 30_000,
-      });
-      assertResult(setup.outcome(child), code, reason);
+      const result = runActionStep(t, { workspace: makeCaller(t, options) });
+      assertResult(result, code, reason);
     });
   }
+
+  it("照合の本体が reason を書かずに 0 で終わっても、run のステップは失敗する", (t) => {
+    // 入口の判定が外れた本体のように、照合せず何も書かずに 0 で終わる本体を、
+    // GITHUB_ACTION_PATH から見える場所へ置く。
+    const tree = tempDir(t);
+    mkdirSync(path.join(tree, "aislop"));
+    const ran = path.join(tree, "silent-verifier-ran");
+    writeFileSync(
+      path.join(tree, "aislop", "verify-bootstrap.mjs"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(ran)}, "");\n`,
+    );
+    const actionPath = path.join(tree, "actions", "aislop-bootstrap-verify");
+    mkdirSync(actionPath, { recursive: true });
+    const result = runActionStep(t, { actionPath, workspace: makeCaller(t) });
+    // 本体が見つからないなどの別の失敗を、赤と取り違えない。
+    assert.ok(existsSync(ran), `差し替えた本体が走っていない:\n${result.log}`);
+    assert.ok(!result.reasons.includes("reason=ok"));
+    assert.ok(
+      Number.isInteger(result.code) && result.code !== 0,
+      `reason=ok が無いのに、ステップが終了コード ${result.code} で通った:\n${result.log}`,
+    );
+  });
 });
 
 describe("固定例 tests/fixtures/aislop-caller（validate.yml のジョブが使う）", () => {

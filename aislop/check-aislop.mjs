@@ -335,10 +335,22 @@ export function checkReport(list, report, probeTool) {
   }
   if (report.score === null || report.scoreable === false) {
     const failedEngines = report.coverage?.failedEngines;
-    const names = Array.isArray(failedEngines) && failedEngines.length>0 ? `失敗したエンジン（coverage.failedEngines）: ${failedEngines.join("、")}。` : "";
-    failures.push(
-      `aislop の結果に点が付いていません（score: ${JSON.stringify(report.score ?? null)}、scoreable: ${JSON.stringify(report.scoreable ?? null)}）。${names}点が付いていない結果は、指摘が一覧と一致しても通しません。エンジンが失敗していないか確かめてください。`,
-    );
+    const coverageFailed = Array.isArray(failedEngines) ? failedEngines : [];
+    const engineFailed = report.engines
+      ? Object.entries(report.engines)
+          .filter(([, engine]) => engine && engine.failed === true)
+          .map(([name]) => name)
+      : [];
+    const hasEngineFailure = coverageFailed.length > 0 || engineFailed.length > 0;
+    const isUnscoredAllowed =
+      report.score === null && report.scoreable === false && !hasEngineFailure;
+    if (!isUnscoredAllowed) {
+      const failedNames = [...new Set([...coverageFailed, ...engineFailed])];
+      const names = failedNames.length > 0 ? `失敗したエンジン（coverage.failedEngines）: ${failedNames.join("、")}。` : "";
+      failures.push(
+        `aislop の結果に点が付いていません（score: ${JSON.stringify(report.score ?? null)}、scoreable: ${JSON.stringify(report.scoreable ?? null)}）。${names}点が付いていない結果は、指摘が一覧と一致しても通しません。エンジンが失敗していないか確かめてください。`,
+      );
+    }
   }
   const engineProblems = checkEngines(list, report.engines, resolved, probeTool);
   const suspectEngines = new Set(engineProblems.map((p) => p.engine));

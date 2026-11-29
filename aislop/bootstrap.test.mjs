@@ -14,7 +14,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -124,6 +125,45 @@ describe("キャッシュの置き場所", () => {
       cacheRootDir({}),
       path.join(homedir(), ".cache", "aislop-check"),
     );
+  });
+
+  it("ホームを引けず homedir() が例外を投げても落ちず、一時フォルダの下の aislop-check になる（issue #51）", () => {
+    // Node の os.homedir() は、HOME が無く実行 UID のユーザー情報も引けないと、空文字ではなく
+    // SystemError（uv_os_homedir）を投げる。bootstrap.mjs は node:os の名前付きの homedir を
+    // 読むので、os.homedir を差し替えて syncBuiltinESMExports() で名前付きの束縛へ写す。
+    const original = os.homedir;
+    os.homedir = () => {
+      const error = new Error(
+        "A system error occurred: uv_os_homedir returned ENOENT (no such file or directory)",
+      );
+      error.code = "ERR_SYSTEM_ERROR";
+      throw error;
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => homedir(), { code: "ERR_SYSTEM_ERROR" });
+      let root;
+      assert.doesNotThrow(() => {
+        root = cacheRootDir({});
+      });
+      assert.equal(root, path.join(tmpdir(), "aislop-check"));
+    } finally {
+      os.homedir = original;
+      syncBuiltinESMExports();
+    }
+    assert.doesNotThrow(() => homedir());
+  });
+
+  it("ホームが空文字なら、一時フォルダの下の aislop-check になる", () => {
+    const original = os.homedir;
+    os.homedir = () => "";
+    syncBuiltinESMExports();
+    try {
+      assert.equal(cacheRootDir({}), path.join(tmpdir(), "aislop-check"));
+    } finally {
+      os.homedir = original;
+      syncBuiltinESMExports();
+    }
   });
 
   it("リポジトリの中（node_modules や直下）には置かない", () => {

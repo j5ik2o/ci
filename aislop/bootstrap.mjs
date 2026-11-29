@@ -137,7 +137,12 @@ export function cacheRootDir(env = process.env) {
   if (env.XDG_CACHE_HOME) {
     return path.resolve(env.XDG_CACHE_HOME, "aislop-check");
   }
-  const home = homedir();
+  let home = "";
+  try {
+    home = homedir();
+  } catch {
+    home = "";
+  }
   if (home) return path.join(home, ".cache", "aislop-check");
   return path.join(tmpdir(), "aislop-check");
 }

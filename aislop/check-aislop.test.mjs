@@ -895,6 +895,8 @@ describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
   // oxlint-unavailable は obs2u-0222、mixed-linter-failed は obs3-0222、
   // js-real は js-0222（event-store-adapter-js 78e6118）、
   // go-real-missing-tools は go-0222（event-store-adapter-go 0617d79）。
+  // kotlin-unsupported は issue #49 のために足したもので、cqrs-es-example-kotlin
+  // （933699d、aislop 0.22.2）で流した `npx aislop scan --json` の実出力（終了コード 0）。
   // 別のファイルに置かないのは、bootstrap の test の口が check-aislop.mjs と
   // このファイルだけを取ってきて流すため。
   const AISLOP_0222_REPORTS = {
@@ -1049,6 +1051,27 @@ describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
       ],
       summary: {"errors":0,"warnings":22,"fixable":7,"files":224},
     },
+    "kotlin-unsupported": {
+      schemaVersion: "1",
+      cliVersion: "0.22.2",
+      version: "0.22.2",
+      score: null,
+      label: "not scored",
+      scoreable: false,
+      coverage: {"supportedFiles":2,"unsupportedFiles":88,"dominantUnsupported":"Kotlin","scoreable":false},
+      engines: {
+        "format": {"issues":0,"skipped":false},
+        "lint": {"issues":0,"skipped":false},
+        "code-quality": {"issues":2,"skipped":false},
+        "ai-slop": {"issues":0,"skipped":false},
+        "security": {"issues":0,"skipped":false},
+      },
+      diagnostics: [
+        {"filePath":"package.json","engine":"code-quality","rule":"knip/skipped","severity":"info","message":"Unused code check skipped: Knip is not set up in this project","line":0},
+        {"filePath":"scripts/aislop-check-bootstrap.mjs","engine":"code-quality","rule":"complexity/file-too-large","severity":"warning","message":"File too large (limit: 400, flagged above 441 lines)","line":0},
+      ],
+      summary: {"errors":0,"warnings":1,"fixable":0,"files":2},
+    },
   };
   const readFixture = (name) => structuredClone(AISLOP_0222_REPORTS[name]);
   // scan の終了コード（同じ生データの <tag>.code の値）。
@@ -1058,6 +1081,7 @@ describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
     "mixed-linter-failed": 1,
     "js-real": 1,
     "go-real-missing-tools": 0,
+    "kotlin-unsupported": 0,
   };
   // 一覧は、確かめのときと同じく warn 以上の指摘をそのまま受け入れて作る。
   // 指摘の照合では落ちない形にして、エンジンと点と終了コードの読み方だけを見る。
@@ -1245,6 +1269,173 @@ describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
       const { code, output } = await runFixture("go-real-missing-tools", { probeTool: absentAll });
       assert.equal(code, 0, output);
       assert.match(output, /一致します/);
+    });
+  });
+
+  describe("言語に対応していないための点なし（issue #49）", () => {
+    // 0.22.2 は点を伏せた理由を JSON の次の欄で分けて出す（dist/json-*.js の buildJsonOutput、
+    // dist/index.js の deriveScanCoverage）。score・label・scoreable は理由によらず同じ
+    // （null・"not scored"・false）なので、理由の見分けには使えない。
+    // - エンジンの失敗: coverage.failedEngines（失敗したときだけ出る）と engines.<名前>.failed。
+    // - 対応していない言語: failedEngines も failed も無く、coverage.unsupportedFiles が
+    //   10 以上かつ supportedFiles の3倍より多い（dominantUnsupported にその言語）。
+    const kotlin = () => readFixture("kotlin-unsupported");
+    // 混在の実出力（mixed-linter-failed）の lint の失敗の記録。
+    const mixedLintFailure = () => {
+      const { failed, skipReason } = readFixture("mixed-linter-failed").engines.lint;
+      return { failed, skipReason };
+    };
+
+    it("固定例は、点が無く、エンジンの失敗の記録も無い形である", () => {
+      const report = kotlin();
+      assert.equal(report.score, null);
+      assert.equal(report.label, "not scored");
+      assert.equal(report.scoreable, false);
+      assert.equal(report.coverage.scoreable, false);
+      assert.equal(report.coverage.dominantUnsupported, "Kotlin");
+      assert.equal(Object.hasOwn(report.coverage, "failedEngines"), false);
+      for (const [name, engine] of Object.entries(report.engines)) {
+        assert.equal(engine.failed, undefined, name);
+        assert.equal(engine.skipped, false, name);
+      }
+    });
+
+    it("エンジンが失敗しておらず、指摘が一覧と一致すれば、checkReport は通す", () => {
+      const report = kotlin();
+      assert.deepEqual(checkReport(listFor(report), report, absentAll), []);
+    });
+
+    it("runChecks は終了コード 0 を返し、一致したと出す", async () => {
+      const { code, output } = await runFixture("kotlin-unsupported");
+      assert.equal(code, 0, output);
+      assert.match(output, /aislop@0\.22\.2 の warn 以上の指摘は、scripts\/aislop-accepted\.json と一致します/);
+      assert.doesNotMatch(output, /点が付いていません/);
+    });
+
+    it("score が null なのに scoreable が欠けていれば、失敗の記録が無くても落とす（形の食い違い）", () => {
+      // 0.22.2 の buildJsonOutput では score が null になるのは scoreable が false のときだけなので、
+      // scoreable の欠けた点なしは出ない形である。言語に対応していないための点なしとは見なさない。
+      const { scoreable, ...report } = kotlin();
+      assert.equal(scoreable, false);
+      assert.equal(report.score, null);
+      const failures = checkReport(listFor(report), report, absentAll);
+      assert.ok(failures.length > 0, "scoreable の欠けた点なしの結果が通った");
+      assert.match(failures.join("\n"), /scoreable/);
+    });
+
+    it("点なしでも、一覧に無い指摘は今までどおり落とす", async () => {
+      const report = kotlin();
+      const list = listFor(report);
+      list.accepted = [];
+      const failures = checkReport(list, report, absentAll);
+      assert.ok(failures.length > 0, "一覧に無い指摘が通った");
+      assert.match(failures.join("\n"), /受け入れ一覧に無い warn 以上の指摘が 1 件あります/);
+    });
+
+    // 次の2つの固定例は、Kotlin の実出力に、混在の実出力（mixed-linter-failed）の
+    // lint の failed・skipReason と coverage.failedEngines を足して作ったもの（実出力そのものではない）。
+    it("同じ Kotlin の形でも、lint が failed（failedEngines あり）なら落とし、説明に失敗したエンジンを出す", async () => {
+      const base = kotlin();
+      const report = {
+        ...base,
+        coverage: { ...base.coverage, failedEngines: ["lint"] },
+        engines: { ...base.engines, lint: { ...base.engines.lint, ...mixedLintFailure() } },
+      };
+      const failures = checkReport(listFor(report), report, absentAll);
+      assert.ok(failures.length > 0, "失敗したエンジンのある点なしの結果が通った");
+      const joined = failures.join("\n");
+      assert.match(joined, /lint/);
+      assert.match(joined, /golangci-lint failed \(exit 3\)/);
+      const run = await runWith(report, { status: 1, probeTool: absentAll });
+      assert.equal(run.code, 1, run.output);
+      assert.doesNotMatch(run.output, /一致します/);
+    });
+
+    it("同じ Kotlin の形で、coverage.failedEngines だけがあっても落とし、そのエンジンを名指しする", () => {
+      const base = kotlin();
+      const report = { ...base, coverage: { ...base.coverage, failedEngines: ["lint"] } };
+      const failures = checkReport(listFor(report), report, absentAll);
+      assert.ok(failures.length > 0, "coverage.failedEngines のある点なしの結果が通った");
+      assert.match(failures.join("\n"), /lint/);
+    });
+
+    it("同じ Kotlin の形で、engines.<名前>.failed だけがあっても落とす", () => {
+      const base = kotlin();
+      const report = {
+        ...base,
+        engines: { ...base.engines, lint: { ...base.engines.lint, ...mixedLintFailure() } },
+      };
+      const failures = checkReport(listFor(report), report, absentAll);
+      assert.ok(failures.length > 0, "engines.lint.failed のある点なしの結果が通った");
+      assert.match(failures.join("\n"), /lint: failed になりました。golangci-lint failed \(exit 3\)/);
+    });
+
+    describe("失敗したエンジンの実出力は、今までどおり落とし、説明に失敗したエンジンを出す（回帰）", () => {
+      for (const [name, reason] of [
+        ["mixed-linter-failed", /golangci-lint failed \(exit 3\)/],
+        ["all-linters-failed", /golangci-lint failed \(exit 3\)/],
+        ["oxlint-unavailable", /oxlint is unavailable/],
+      ]) {
+        it(name, async () => {
+          const report = readFixture(name);
+          assert.deepEqual(report.coverage.failedEngines, ["lint"]);
+          const failures = checkReport(listFor(report), report, absentAll);
+          assert.ok(failures.length > 0, `${name} が通った`);
+          assert.match(failures.join("\n"), /lint: failed になりました/);
+          assert.match(failures.join("\n"), reason);
+          const { code, output } = await runFixture(name, { probeTool: absentAll });
+          assert.equal(code, 1, output);
+          assert.doesNotMatch(output, /一致します/);
+        });
+      }
+
+      it("score null で coverage.failedEngines があり、エンジンの記録に failed が無い形も落とし、そのエンジンを名指しする", () => {
+        const report = withoutEngineFailure();
+        assert.equal(report.score, null);
+        assert.deepEqual(report.coverage.failedEngines, ["lint"]);
+        const failures = checkReport(listFor(report), report, absentAll);
+        assert.ok(failures.length > 0, "failedEngines のある点なしの結果が通った");
+        assert.match(failures.join("\n"), /lint/);
+      });
+    });
+
+    it("点の付くふつうの結果（JS の実物の形）は、今までどおり通す（回帰）", () => {
+      const report = readFixture("js-real");
+      assert.deepEqual(checkReport(listFor(report), report, absentAll), []);
+    });
+
+    describe("点なしでも、エンジンの記録の確かめは弱めない（回帰）", () => {
+      it("一覧にあるエンジンの記録が無ければ落とす", () => {
+        const base = kotlin();
+        const { lint, ...engines } = base.engines;
+        assert.ok(lint);
+        const report = { ...base, engines };
+        const failures = checkReport(listFor(base), report, absentAll);
+        assert.match(failures.join("\n"), /lint: 動いていません/);
+      });
+
+      it("skipped で欠けた道具の記録が無ければ落とす", () => {
+        const base = kotlin();
+        const report = {
+          ...base,
+          engines: { ...base.engines, lint: { ...base.engines.lint, skipped: true } },
+        };
+        const failures = checkReport(listFor(report), report, absentAll);
+        assert.match(failures.join("\n"), /lint: skipped になりました。欠けた道具の記録が無いため/);
+      });
+
+      it("skipped で欠けた道具の未導入を確かめられなければ落とす", () => {
+        const base = kotlin();
+        const report = {
+          ...base,
+          engines: {
+            ...base.engines,
+            lint: { ...base.engines.lint, skipped: true, missingTools: ["golangci-lint"] },
+          },
+        };
+        const failures = checkReport(listFor(report), report, probeLikeCreateProbeTool);
+        assert.match(failures.join("\n"), /lint: skipped になりました。欠けた道具 golangci-lint の未導入を、検査側で確かめられませんでした/);
+      });
     });
   });
 });

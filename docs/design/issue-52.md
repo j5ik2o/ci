@@ -136,7 +136,7 @@ takt-dash の例（`.github/workflows/ci.yml:85-86`）：
 - 呼び出し側：足した1ステップを消す PR を出す（差し戻しの revert でよい）。pin のキーは残してよい。照合が無ければ、誰も読まないからである。
 - j5ik2o/ci：タグは動かさない。照合の誤りは新しいタグで直し、呼び出し側が `uses:` を上げる。
 - 照合が誤って赤になったときは、raw.githubusercontent.com の障害か、pin.ref の誤りのどちらかである。
-- raw.githubusercontent.com への依存は、照合と写しで同じではない。照合は、毎回この URL を取得する。写しは、照合済みのキャッシュ（`~/.cache/aislop-check/<ref>/`）が無いときだけ取得する。
+- raw.githubusercontent.com への依存は、照合と写しで同じではない。照合は、毎回 `bootstrap.mjs` を取得する。写しは、同じホストから `check-aislop.mjs`（test では `check-aislop.test.mjs` も）を取得するが、照合済みのキャッシュ（`~/.cache/aislop-check/<ref>/`）があれば取得しない。
   - GitHub ホストの runner はジョブごとにホームが空なので、写しも毎回取得する。この場合、依存は増えない。
   - 呼び出し側が `actions/cache` などでキャッシュを持ち越している場合は、照合だけが新しく raw を要る。その呼び出し側では、raw の障害のときに、前は通った CI が照合で赤になる。
 - raw の障害で赤になったら、ジョブを再実行する。障害を理由に照合のステップを外すことはしない。外すなら、上の「呼び出し側」の戻し方として PR で行う。

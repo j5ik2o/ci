@@ -32,3 +32,53 @@ jobs:
           bash tests/review-thread-resolution-smoke.sh
       - name: Review-thread smoke tests (jq 1.7)
         run: bash tests/review-thread-resolution-smoke-jq.sh 1.7
+
+  # The action always checks scripts/ at the workspace root, so this job checks
+  # out the shared repository into .shared-ci and copies the fixture caller to the
+  # root (docs/design/issue-52.md). The action fetches the canonical files from
+  # raw.githubusercontent.com.
+  aislop-bootstrap-verify:
+    name: Verify aislop bootstrap copy action
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout shared CI
+        uses: actions/checkout@v6
+        with:
+          path: .shared-ci
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Place the fixture caller at the workspace root
+        run: |
+          mkdir scripts
+          cp .shared-ci/tests/fixtures/aislop-caller/scripts/aislop-check-bootstrap.mjs \
+            .shared-ci/tests/fixtures/aislop-caller/scripts/aislop-check-pin.json \
+            scripts/
+      - name: Verify the unchanged copy
+        id: unchanged
+        uses: ./.shared-ci/actions/aislop-bootstrap-verify
+      - name: Expect reason ok
+        env:
+          REASON: ${{ steps.unchanged.outputs.reason }}
+        run: |
+          echo "reason=$REASON"
+          test "$REASON" = ok
+      - name: Add one line to the copy
+        run: echo '// tampered' >> scripts/aislop-check-bootstrap.mjs
+      - name: Verify the changed copy
+        id: tampered
+        continue-on-error: true
+        uses: ./.shared-ci/actions/aislop-bootstrap-verify
+      # The outcome alone also passes on a fetch outage, so check the reason from
+      # the failed step's own output. A separate CLI run could succeed after the
+      # outage and let both checks pass.
+      - name: Expect a copy-mismatch failure
+        env:
+          OUTCOME: ${{ steps.tampered.outcome }}
+          REASON: ${{ steps.tampered.outputs.reason }}
+        run: |
+          echo "outcome=$OUTCOME reason=$REASON"
+          test "$OUTCOME" = failure
+          test "$REASON" = copy-mismatch

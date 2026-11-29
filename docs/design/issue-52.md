@@ -67,12 +67,24 @@ pin.ref は `aislop-check-v<数>` の形のタグに限る。理由は2つある
 
 | ファイル | 変更 |
 |---|---|
-| `actions/aislop-bootstrap-verify/action.yml`（新規） | composite アクション。入力は `working-directory`（既定 `.`）の1つ。ステップは1つで、`shell: bash`、`run: node "$GITHUB_ACTION_PATH/../../aislop/verify-bootstrap.mjs" "$INPUT_WORKING_DIRECTORY"`。`$GITHUB_ACTION_PATH/../../` で同じタグの j5ik2o/ci を指す形は、`actions/review-thread-resolution/action.yml:80` と同じである。node は呼び出し側の `actions/setup-node` のものを使い、アクションでは入れない。 |
+| `actions/aislop-bootstrap-verify/action.yml`（新規） | composite アクション。入力は `working-directory`（既定 `.`）の1つ。ステップは1つで、形は下のとおり。composite アクションには `INPUT_*` の環境変数が自動では入らないので、`env:` で入力を明示して渡す。`$GITHUB_ACTION_PATH/../../` で同じタグの j5ik2o/ci を指す形と、入力を `env:` で渡す形は、`actions/review-thread-resolution/action.yml:66-80` と同じである。node は呼び出し側の `actions/setup-node` のものを使い、アクションでは入れない。 |
 | `aislop/verify-bootstrap.mjs`（新規） | 照合の本体。下の「照合の決まり」を実装する。テストから呼べるよう、取得の部分を差し替えられる関数（例：`verifyBootstrapCopy({ root, fetchCanonical })`）を export し、CLI はそれを `fetch` で呼ぶ。 |
 | `aislop/verify-bootstrap.test.mjs`（新規） | 下の「テストの観点」。`fetchCanonical` を差し替え、ネットワーク無しで走らせる。 |
 | `scripts/validate-workflows.sh` の22行目の後 | `node --test --test-reporter=spec aislop/verify-bootstrap.test.mjs` を足す。いまの Validate では aislop のテストが1つも走っていない（22行目は takt-review-wrapper だけ）。足さないと、新しいテストの赤が CI に出ない。既存の `aislop/*.test.mjs` を Validate に入れるかは、この issue の外とする。 |
 | `.github/workflows/validate.yml` | アクション自体を、`uses: ./actions/aislop-bootstrap-verify` でフィクスチャ（`tests/fixtures/aislop-caller/`：v7 の正本と同じ写しと、`ref: aislop-check-v7` の pin）に向けて流すステップを足す。赤の場合も、写しを1行変えたフィクスチャに `continue-on-error: true` で流し、`steps.<id>.outcome == 'failure'` を確かめる。 |
 | `aislop/README.md` | (1) 「How a caller repository adopts this」の4の pin の例に `bootstrap.mjs` のキーを足す。(2) 5に、写しを呼ぶ最初のステップの前へ `uses:` の1ステップを置くことを足す。(3) 写しの照合の節を足す（何と照らすか、ref はタグに限ること、手元には効かないこと）。(4) Versioning の節に、照合を使う呼び出し側では ref にコミットを書けないことを足す。`aislop/bootstrap.mjs` の頭の注釈の「タグ（またはコミット）」は、写しを変えないために今回は残す。#476 で写しを作り直すときに直す。 |
+
+`actions/aislop-bootstrap-verify/action.yml` のステップの形：
+
+```yaml
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: node "$GITHUB_ACTION_PATH/../../aislop/verify-bootstrap.mjs" "$INPUT_WORKING_DIRECTORY"
+```
 
 `aislop/bootstrap.mjs` は変えない。今の写し（v3・v6・v7）は、そのまま照合を通る。
 
@@ -84,7 +96,7 @@ pin.ref は `aislop-check-v<数>` の形のタグに限る。理由は2つある
 2. `pin.ref` が `^aislop-check-v[1-9][0-9]*$` に合わなければ赤。
 3. `pin.files["bootstrap.mjs"]` が64桁の16進数でなければ赤（キーが無い場合も含む）。
 4. `<root>/scripts/aislop-check-bootstrap.mjs` を読み、SHA-256 を取る。無ければ赤。
-5. `https://raw.githubusercontent.com/j5ik2o/ci/<pin.ref>/aislop/bootstrap.mjs` を取得し、SHA-256 を取る。制限時間は60秒（`bootstrap.mjs` の `FETCH_TIMEOUT_MS` と同じ）。取得の失敗（HTTP 404 を含む）は赤。キャッシュは持たない。
+5. `https://raw.githubusercontent.com/j5ik2o/ci/<pin.ref>/aislop/bootstrap.mjs` を取得し、SHA-256 を取る。制限時間は60秒（`bootstrap.mjs` の `FETCH_TIMEOUT_MS` と同じ）。取得の失敗（HTTP 404 を含む）は赤。キャッシュは持たない。照合の基準を毎回 j5ik2o/ci から取り直すためである。キャッシュを持つと、そのキャッシュの中身を何と照らすかが問題になる。pin は同じ PR で変えられるので、基準にならない。
 6. 写しのハッシュが正本と違えば赤。
 7. pin の値が正本と違えば赤。
 8. どれも通れば、ref と正本のハッシュを1行出して終了コード 0。
@@ -123,7 +135,11 @@ takt-dash の例（`.github/workflows/ci.yml:85-86`）：
 
 - 呼び出し側：足した1ステップを消す PR を出す（差し戻しの revert でよい）。pin のキーは残してよい。照合が無ければ、誰も読まないからである。
 - j5ik2o/ci：タグは動かさない。照合の誤りは新しいタグで直し、呼び出し側が `uses:` を上げる。
-- 照合が誤って赤になったときは、raw.githubusercontent.com の障害か、pin.ref の誤りのどちらかである。前者は、写しが正本を取り寄せる経路と同じ依存なので、新しい依存は増えない。
+- 照合が誤って赤になったときは、raw.githubusercontent.com の障害か、pin.ref の誤りのどちらかである。
+- raw.githubusercontent.com への依存は、照合と写しで同じではない。照合は、毎回この URL を取得する。写しは、照合済みのキャッシュ（`~/.cache/aislop-check/<ref>/`）が無いときだけ取得する。
+  - GitHub ホストの runner はジョブごとにホームが空なので、写しも毎回取得する。この場合、依存は増えない。
+  - 呼び出し側が `actions/cache` などでキャッシュを持ち越している場合は、照合だけが新しく raw を要る。その呼び出し側では、raw の障害のときに、前は通った CI が照合で赤になる。
+- raw の障害で赤になったら、ジョブを再実行する。障害を理由に照合のステップを外すことはしない。外すなら、上の「呼び出し側」の戻し方として PR で行う。
 
 ### 残る穴（隠さずに書く）
 

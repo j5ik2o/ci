@@ -1,0 +1,12 @@
+name: Aislop Bootstrap Verify
+description: Verify the caller bootstrap copy against the canonical files.
+outputs:
+  reason:
+    description: Verification reason.
+    value: ${{ steps.verify.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/../../aislop/verify-bootstrap.mjs" "$GITHUB_WORKSPACE"

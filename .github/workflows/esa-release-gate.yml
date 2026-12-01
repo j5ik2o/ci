@@ -1,0 +1,115 @@
+name: ESA Release Gate
+
+# Read-only reusable gate for the six event-store-adapter release paths.
+#
+# Callers keep their existing tag and publish jobs.  This workflow only decides
+# skip / new-tag / existing-go-tag / publish from the pinned shared commit.  The
+# same `scripts/esa-release-gate/gate.py collect` entry can be run again inside a
+# caller's serialized release job right before a write, with the pinned
+# `j5ik2o/ci` checkout and the candidate checkout below.
+#
+# The workflow takes no secrets, no environment, and no free-form paths.  The
+# repository comes from github.repository; the language and the version-file
+# layout come from the fixed table in the shared entry.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Decision mode: tag (main push) or publish (release tag push)."
+        required: true
+        type: string
+      ci_ref:
+        description: "Full 40-hex commit SHA of j5ik2o/ci to run."
+        required: true
+        type: string
+      sha:
+        description: "Full 40-hex candidate commit SHA."
+        required: true
+        type: string
+      tag:
+        description: "Requested official tag (vX.Y.Z). Required for publish mode only."
+        required: false
+        type: string
+        default: ""
+    outputs:
+      decision:
+        description: "skip, new-tag, existing-go-tag, or publish."
+        value: ${{ jobs.gate.outputs.decision }}
+      repository:
+        description: "Repository the decision belongs to."
+        value: ${{ jobs.gate.outputs.repository }}
+      sha:
+        description: "Candidate commit the decision belongs to."
+        value: ${{ jobs.gate.outputs.sha }}
+      tag:
+        description: "Official tag derived from the version; empty for skip."
+        value: ${{ jobs.gate.outputs.tag }}
+      module:
+        description: "Go module path for new-tag and existing-go-tag; empty otherwise."
+        value: ${{ jobs.gate.outputs.module }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  gate:
+    name: Collect and decide
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+      repository: ${{ steps.decide.outputs.repository }}
+      sha: ${{ steps.decide.outputs.sha }}
+      tag: ${{ steps.decide.outputs.tag }}
+      module: ${{ steps.decide.outputs.module }}
+    steps:
+      - name: Checkout the pinned shared gate
+        uses: actions/checkout@v6
+        with:
+          repository: j5ik2o/ci
+          ref: ${{ inputs.ci_ref }}
+          path: .shared-ci
+          persist-credentials: false
+
+      - name: Checkout the candidate
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.sha }}
+          path: .candidate
+          persist-credentials: false
+
+      - name: Verify the pinned shared commit and candidate
+        env:
+          CI_REF: ${{ inputs.ci_ref }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .shared-ci rev-parse HEAD)" = "$CI_REF"
+          test "$(git -C .candidate rev-parse HEAD)" = "$SHA"
+
+      - name: Collect and decide
+        id: decide
+        env:
+          CI_REF: ${{ inputs.ci_ref }}
+          MODE: ${{ inputs.mode }}
+          SHA: ${{ inputs.sha }}
+          TAG: ${{ inputs.tag }}
+          EVENT: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.event_name == 'push' && github.event.after || inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .shared-ci/scripts/esa-release-gate/gate.py collect \
+            --repository "$GITHUB_REPOSITORY" \
+            --mode "$MODE" \
+            --sha "$SHA" \
+            --tag "$TAG" \
+            --ci-ref "$CI_REF" \
+            --event "$EVENT" \
+            --event-sha "$EVENT_SHA" \
+            --candidate-dir .candidate \
+            --ci-dir .shared-ci \
+            --output "$GITHUB_OUTPUT"

@@ -1,0 +1,44 @@
+name: Review Thread Resolution Caller
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to refresh. Leave empty to refresh all open main PRs.
+        required: false
+        type: string
+      wait_for_other_checks:
+        description: Run as an event refresh (true) or as a CI gate (false).
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  refresh:
+    uses: ./.github/workflows/review-thread-resolution.yml
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      wait_for_other_checks: ${{ (github.event_name != 'workflow_dispatch' || inputs.wait_for_other_checks) && 'true' || 'false' }}
+      base_branch: main
+      required_context: Check unresolved comments
+      skip_status_for_dependabot: "false"
+      ci_ref: v2

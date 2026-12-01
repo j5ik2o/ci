@@ -31,9 +31,12 @@ The caller job result and the business decision are separate facts.
 - `job_result == skipped` is unexecuted; aggregation fails.
 - `decision == reject` is an explicit business rejection.  A reject-expected
   case passes only when `decision == expected == reject`.
-- A missing or unknown job result, a missing or unknown decision, a missing or
-  unknown expected value, and an execution error all fail aggregation.  None of
-  them becomes a business skip or reject.
+- A missing or unknown job result, a missing or unknown decision, and an
+  execution error all fail aggregation and never become a business skip or
+  reject.
+- A missing or unknown expected value also fails aggregation, while preserving
+  the `business_class` of a valid received decision (`skip`, `reject`, or
+  `write`).
 
 ## Local verification
 

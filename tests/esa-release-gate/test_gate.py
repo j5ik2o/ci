@@ -322,3 +322,64 @@ class SharedEntry(unittest.TestCase):
             self.assertNotIn("environment", job, name)
             self.assertNotIn("secrets", job, name)
             self.assertEqual(job.get("permissions", spec.get("permissions")), read, name)
+
+    def test_candidate_checkout_fetches_full_history(self):
+        import yaml
+
+        workflow = ROOT / ".github/workflows/esa-release-gate.yml"
+        spec = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        candidate_steps = [
+            step
+            for job in spec["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("uses", "").startswith("actions/checkout@")
+            and step.get("with", {}).get("path") == ".candidate"
+        ]
+        self.assertEqual(len(candidate_steps), 1, "expected exactly one candidate checkout step")
+        fetch_depth = candidate_steps[0].get("with", {}).get("fetch-depth")
+        self.assertEqual(
+            fetch_depth,
+            "0",
+            "candidate checkout must set fetch-depth: 0 so parent commits and merge-base history are present",
+        )
+
+    def test_properties_workflow_runs_caller_tests(self):
+        import shlex
+        import yaml
+
+        workflow = ROOT / ".github/workflows/esa-release-gate-properties.yml"
+        self.assertTrue(workflow.is_file(), f"properties workflow is missing: {workflow.relative_to(ROOT)}")
+        spec = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+        caller_dir = "tests/fixtures/esa-release-gate-caller/scripts"
+        caller_file = f"{caller_dir}/test_caller.py"
+
+        def runs_caller_suite(step):
+            if step.get("if") is not None or step.get("continue-on-error") == "true":
+                return False
+            for raw_line in step.get("run", "").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                try:
+                    tokens = shlex.split(line)
+                except ValueError:
+                    continue
+                if not tokens or not tokens[0].startswith("python"):
+                    continue
+                if caller_file in tokens:
+                    return True
+                if "unittest" in tokens and "discover" in tokens and caller_dir in tokens:
+                    return True
+            return False
+
+        matching_steps = [
+            step
+            for job in spec["jobs"].values()
+            for step in job.get("steps", [])
+            if runs_caller_suite(step)
+        ]
+        self.assertTrue(
+            matching_steps,
+            f"{workflow.relative_to(ROOT)} must include an unconditional step running "
+            f"{caller_file} (or unittest discover under {caller_dir})",
+        )

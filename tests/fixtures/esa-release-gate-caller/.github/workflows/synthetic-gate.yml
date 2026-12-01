@@ -1,0 +1,61 @@
+name: Synthetic ESA release gate
+
+# Test-only workflow_call for item 899.  It has no tag, publish, environment,
+# secret, OIDC, or write step.  It checks out j5ik2o/ci at a full 40-hex commit
+# and runs the production collector with a synthetic push event and fake reads.
+
+on:
+  workflow_call:
+    inputs:
+      ci_ref:
+        description: "Full 40-hex commit of j5ik2o/ci to run."
+        required: true
+        type: string
+      fixture:
+        description: "Fixture name under tests/fixtures/esa-release-gate-caller/fixtures."
+        required: true
+        type: string
+    outputs:
+      decision:
+        description: "skip, new-tag, existing-go-tag, publish, or reject."
+        value: ${{ jobs.gate.outputs.decision }}
+      expected:
+        description: "The decision the fixture expects."
+        value: ${{ jobs.gate.outputs.expected }}
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Synthetic gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+      expected: ${{ steps.decide.outputs.expected }}
+    steps:
+      - name: Checkout the pinned shared gate
+        uses: actions/checkout@v6
+        with:
+          repository: j5ik2o/ci
+          ref: ${{ inputs.ci_ref }}
+          path: .shared-ci
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Decide from a synthetic push event and fake responses
+        id: decide
+        env:
+          CI_REF: ${{ inputs.ci_ref }}
+          FIXTURE: ${{ inputs.fixture }}
+        run: |
+          set -euo pipefail
+          python3 .shared-ci/tests/fixtures/esa-release-gate-caller/scripts/synthetic_gate.py \
+            --ci-ref "$CI_REF" \
+            --fixture ".shared-ci/tests/fixtures/esa-release-gate-caller/fixtures/${FIXTURE:?}.json" \
+            --output "$GITHUB_OUTPUT"

@@ -1,0 +1,50 @@
+name: ESA release gate caller
+
+# Fixture for item 899.  This is copied into an isolated caller repository that
+# has no tag or publish processing.  The outer event is pull_request; the gate
+# itself only sees the synthetic push event built by synthetic_gate.py.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Synthetic ESA release gate
+    uses: ./.github/workflows/synthetic-gate.yml
+    with:
+      ci_ref: "REPLACE_WITH_TESTED_CI_SHA"
+      fixture: normal-skip
+    permissions:
+      contents: read
+
+  aggregate:
+    name: Aggregate the caller result
+    needs: gate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the pinned shared gate
+        uses: actions/checkout@v6
+        with:
+          repository: j5ik2o/ci
+          ref: "REPLACE_WITH_TESTED_CI_SHA"
+          path: .shared-ci
+          persist-credentials: false
+      - name: Check the job result and the business decision separately
+        env:
+          JOB_RESULT: ${{ needs.gate.result }}
+          DECISION: ${{ needs.gate.outputs.decision }}
+          EXPECTED: ${{ needs.gate.outputs.expected }}
+        run: |
+          set -euo pipefail
+          python3 .shared-ci/tests/fixtures/esa-release-gate-caller/scripts/aggregate.py \
+            --job-result "$JOB_RESULT" \
+            --decision "$DECISION" \
+            --expected "$EXPECTED" \
+            --output "$GITHUB_OUTPUT"

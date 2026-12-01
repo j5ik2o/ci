@@ -1,0 +1,68 @@
+name: ESA Release Gate Properties
+
+# Candidate read-only check from item 892.  It runs the reviewed six-repository
+# regression, the shared-entry regression, the property-based tests, and the
+# workflow shape test on every pull request and every push to main.  The
+# candidate check name is the job name below; the real name and publisher are
+# observed on a real pull request after approval.
+#
+# This workflow takes no secrets, no environment, no write permission, and no
+# OIDC token.  It never tags, publishes, or calls the release jobs.  There is no
+# path filter and no conditional skip: a test failure fails the job.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  properties:
+    name: ESA release gate properties
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install the test dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check \
+            "hypothesis==6.170.17" "PyYAML==6.0.3"
+
+      - name: Fetch the six pinned revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          T=$(mktemp -d) || exit 1
+          python3 tests/esa-release-gate/fetch-pins.py "$T"
+          echo "ESA_PINNED_SOURCES=$T" >> "$GITHUB_ENV"
+
+      - name: Six-language pinned regression and synthetic responses
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests/esa-release-gate -v
+
+      - name: Shared entry regression, PBT, and workflow shape
+        env:
+          ESA_TEST_TARGET: shared
+          ESA_SHARED_ADAPTER: ${{ github.workspace }}/tests/esa-release-gate/fixture_adapter.py
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests/esa-release-gate -v
+
+      - name: Caller fixture regression
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests/fixtures/esa-release-gate-caller/scripts -p 'test_*.py' -v

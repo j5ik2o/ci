@@ -1,0 +1,217 @@
+{
+  "rs": {
+    "sha": "a6a03cb7eb64cc9627d18dfeda133f3ec84ba1c5",
+    "files": {
+      "quint/release_path.qnt": "584ec970a94f51851d67f172030065801822a844f930fe4eac2bf4bb603a5383",
+      "quint/run-quint.sh": "16ebe327b36f93ba5383b00c54e8f19cc97f312b1e19f1486d3c8088620d05ff",
+      "release-gate-inputs.sh": "abe0940c113e0fda120f72d04d4df8f04d689014581d97b3cbafbfb128dad6f1",
+      "release-gate.py": "b8f0e47de543a431ae643ae5fd486523686e9e40b053ac3dd49e885316d9cebe",
+      "quint/release_path_test.qnt": "3676c44f26e591eb6cca4dfbd6c3ba323a99812ef695aaaf1bac2e925eae7c69",
+      "crates-io.py": "b3becdf20b84407c98d711ff99cccf89cd3ec44c15dc9b77267b9607028aeabc"
+    },
+    "quint": {
+      "TESTS": [
+        "rsPathsTest",
+        "javaPathsTest",
+        "kotlinPathsTest",
+        "scalaPathsTest",
+        "javaR2aOnlyTest",
+        "javaR2bPathsTest",
+        "confirmBoundaryTest",
+        "tagRecoveryTest"
+      ],
+      "POSITIVE_CI": [
+        "rs",
+        "rsNoManual",
+        "rsReleasesOnly",
+        "rsNoLatestTagCheck",
+        "rsVisibleLatest"
+      ],
+      "NEGATIVE_CI": [
+        "rsNoPrecheck:noDuplicatePublish",
+        "rsNoLatestCheck:publishedMonotonic",
+        "rsShortConfirm:neverTimesOutAfterPublished",
+        "rsReleaseNotGated:releaseOnlyAfterConfirmed",
+        "cancelledLeftAlone:stopsAreRecoverable"
+      ]
+    }
+  },
+  "js": {
+    "sha": "f39e94ee8357c3775353328bd28f25aab71525b1",
+    "files": {
+      "quint/release_path.qnt": "584ec970a94f51851d67f172030065801822a844f930fe4eac2bf4bb603a5383",
+      "quint/run-quint.sh": "2fa6bb7d0b6e09ab3d372214791d10cc58f590afea8515eab7d7b0c90df1854c",
+      "release-gate-inputs.sh": "aedba297a09ef95ced4c696ea16d04639c7860893176ace16d3226c5174e1da1",
+      "release-gate.py": "c084f4c1627e477c2f0ccf7c04c098e266dfb419cd607fb92ec55169bac80b6e",
+      "quint/release_path_js.qnt": "284eb03f82885ebff89a1303c3681472c0983149d3fa6caea8709e42d9caeffb",
+      "quint/release_path_js_test.qnt": "4e970f71d6520e1a67447e1879ccb9d982e68ac96ab32c6d95867b27df717718",
+      "quint/release_path_test.qnt": "3676c44f26e591eb6cca4dfbd6c3ba323a99812ef695aaaf1bac2e925eae7c69",
+      "npm-registry.py": "f10b2fdd9036a9647f13c68c6f8beeadf816d1ba7fc451c1a58c83340fe6212a"
+    },
+    "quint": {
+      "TESTS_CI": [
+        "release_path_js_test.qnt:jsPathsTest",
+        "release_path_test.qnt:confirmBoundaryTest"
+      ],
+      "POSITIVE_CI": [
+        "js:safety",
+        "js:neverTimesOutAfterPublished",
+        "jsPrecheckMisses:publishedMonotonic"
+      ],
+      "NEGATIVE_CI": [
+        "jsBefore1161:neverTimesOutAfterPublished",
+        "jsShortConfirm:neverTimesOutAfterPublished",
+        "jsReleaseNotGated:releaseOnlyAfterConfirmed",
+        "jsPrecheckMisses:noDuplicatePublish",
+        "cancelledLeftAlone:stopsAreRecoverable"
+      ]
+    }
+  },
+  "java": {
+    "sha": "e542baa23a351309b7130c40089ae50e7c4dd5a4",
+    "files": {
+      "quint/release_path.qnt": "e0a3b027958fd8de4692e269726a83eba3238a4ce8d49abb0720d8db6c7ce39c",
+      "quint/run-quint.sh": "4b8d3790f15e794bb7984304bf19e67ee4138f27eced337125bcd027413b3d87",
+      "release-gate-inputs.sh": "35f250f4df1b8d94e67aa6714b8e789492faa1fa51b00d772b4d64d79676059e",
+      "release-gate.py": "7acf2ed2d91573f2ae6804655c598c7b0e9ca063b63f912192f9d7ed4b770e49",
+      "quint/release_path_test.qnt": "688176a00ee82094612e86f9df76f9e33bb470a0eeb6ea79bd71019342b8ba55",
+      "central-rules.py": "4429db6b20551d155883c13d000fb1dac5f438f596629a32630842bf2c29cbc4",
+      "central-bundle.py": "410dfef5902b2e57046044449b09997d6ef439b802581516d0175a0ebf2a417c"
+    },
+    "quint": {
+      "TESTS": [
+        "javaPathsTest",
+        "kotlinPathsTest",
+        "scalaPathsTest",
+        "javaR2aOnlyTest",
+        "javaR2bPathsTest",
+        "confirmBoundaryTest",
+        "tagRecoveryTest"
+      ],
+      "POSITIVE_CI": [
+        "javaR2b",
+        "javaR2bReleasesOnly"
+      ],
+      "NEGATIVE_CI": [
+        "stepRecordDropped:noDuplicatePublish",
+        "unknownIgnored:noDuplicatePublish",
+        "noneSkipsQuery:noDuplicatePublish",
+        "noLatestTagCheck:publishedMonotonic",
+        "cancelledLeftAlone:stopsAreRecoverable"
+      ]
+    }
+  },
+  "kotlin": {
+    "sha": "3b20372142674e82f4feb7b37630148982cc223b",
+    "files": {
+      "quint/release_path.qnt": "2276f6f3c37198662964431e1882b60a3df32fcc31d885ba08104fa39d5face9",
+      "quint/run-quint.sh": "339fe637645f466a80a7ab35de68dc3593acf74c48b5aef40ac9ae2b54b93497",
+      "release-gate-inputs.sh": "090f68a4ca739165512578e55cb92e0d3b7dd1a98cc9ec368f56e3dd648942d1",
+      "release-gate.py": "0bc4d9046528710bd7b3378ae2d6a314c3e904229b7f7df7a831a355c88056cc",
+      "quint/release_path_test.qnt": "ccb2dc8c02e418cf3d54d6371a21e2c86d55bc1e06e5705c79c404b0c64b07c4",
+      "central-rules.py": "03f16079fa564aeff08ef8fe550c1640738ee212159ef6ddebffde7da8452ccf",
+      "central-bundle.py": "9d182c37fcba46520a4f555c04616674e7aa8b5b3d0ca5de04f55aff47f5814f"
+    },
+    "quint": {
+      "TESTS": [
+        "javaPathsTest",
+        "kotlinPathsTest",
+        "scalaPathsTest",
+        "javaR2aOnlyTest",
+        "javaR2bPathsTest",
+        "confirmBoundaryTest",
+        "tagRecoveryTest"
+      ],
+      "POSITIVE_CI": [
+        "kotlin",
+        "kotlinNoManual",
+        "kotlinReleasesOnly"
+      ],
+      "NEGATIVE_CI": [
+        "kotlinNoRequired:legacyBeforeNewer",
+        "stepRecordDropped:noDuplicatePublish",
+        "unknownIgnored:noDuplicatePublish",
+        "noneSkipsQuery:noDuplicatePublish",
+        "noLatestTagCheck:publishedMonotonic",
+        "cancelledLeftAlone:stopsAreRecoverable"
+      ]
+    }
+  },
+  "scala": {
+    "sha": "5764f7e40b072328d0ab7ae101627e623a8a0da1",
+    "files": {
+      "quint/release_path.qnt": "e0a3b027958fd8de4692e269726a83eba3238a4ce8d49abb0720d8db6c7ce39c",
+      "quint/run-quint.sh": "9d820a5de943279577a02233b013fe135a53bdf2daf7a80688c0f64bafee746e",
+      "release-gate-inputs.sh": "a044f15e3d1a9fc5dc83306e01d7b04017f4617379aa9ad55ee43e8939d94e4a",
+      "release-gate.py": "c09576ad670b0b113bc6b6f6bb9f799453d9bcb6e25db577879747eaf76ac82b",
+      "quint/release_path_test.qnt": "a7eaef483cf7442ed3f06d07c5c4c6c4254eea9bd2031c61276033f068821d66",
+      "central-rules.py": "b626b6515982fc4577efc4c7568b35f3178efb3184ea23efbf6c80124dd04daa",
+      "central-bundle.py": "59a6c4c13147acca3101dcc9fa8c1d45d59a155280ccdc290f7aea03fd9e5db1"
+    },
+    "quint": {
+      "TESTS": [
+        "javaPathsTest",
+        "kotlinPathsTest",
+        "scalaPathsTest",
+        "javaR2aOnlyTest",
+        "javaR2bPathsTest",
+        "confirmBoundaryTest",
+        "tagRecoveryTest"
+      ],
+      "POSITIVE_CI": [
+        "scala",
+        "scalaNoManual",
+        "scalaReleasesOnly"
+      ],
+      "NEGATIVE_CI": [
+        "scalaNoRequired:legacyBeforeNewer",
+        "stepRecordDropped:noDuplicatePublish",
+        "unknownIgnored:noDuplicatePublish",
+        "noneSkipsQuery:noDuplicatePublish",
+        "noLatestTagCheck:publishedMonotonic",
+        "cancelledLeftAlone:stopsAreRecoverable"
+      ]
+    }
+  },
+  "go": {
+    "sha": "c896bcd0c90ca6dd7f334c7fd8d3d5f9d3df1952",
+    "files": {
+      "quint/release_path.qnt": "d1cb81b7cb73b9afea9893ef2d67d633e34038634c9fcba1c7136eb8f292d429",
+      "quint/run-quint.sh": "ebadb3ce8ea950ae33b822e56f4c813198d3418fb2baa72e3f7b9bd69eedc33f",
+      "release-gate-inputs.sh": "1c160bf0ed4a0818ccefc663f4632aafd662f877bddc6fefc8ad604a480ab78a",
+      "release-gate.py": "0d4bcf11dc507ccf6b2eb003a2a04e1f73717c7e22a768035f2c1481aedfbd32",
+      "quint/release_path_test.qnt": "798a646dabebc27f87578bba5cf5ca5ac2aeb97220647341edaad7b02e7de19b",
+      "go-proxy.py": "bea2f0328f389b20dc09699c6fde7be8e96927206cd7a0acc921ca3f469b31e2",
+      "test_go_proxy_properties.py": "3422ad70bddebe644578c092c4f2e539b63322773668b393d5e31d6a4cc4c751"
+    },
+    "quint": {
+      "TESTS": [
+        "goPathsTest",
+        "rsPathsTest",
+        "javaPathsTest",
+        "kotlinPathsTest",
+        "scalaPathsTest",
+        "javaR2aOnlyTest",
+        "javaR2bPathsTest",
+        "confirmBoundaryTest",
+        "tagRecoveryTest"
+      ],
+      "POSITIVE_CI": [
+        "go",
+        "goTagDeleted",
+        "goSlowProxy"
+      ],
+      "NEGATIVE_CI": [
+        "goManualTags:publishedOnlyFromReleasePR",
+        "goNoProxyPrecheck:noDuplicatePublish",
+        "goNoProxyPrecheck:publishedMonotonic",
+        "goDeleteBeforeVisible:noDuplicatePublish",
+        "goReleaseNotGated:releaseOnlyAfterConfirmed",
+        "goShortConfirm:neverTimesOutAfterPublished",
+        "goNoRerunConfirm:goReleaseRecoverable",
+        "goExistsStops:goReleaseRecoverable",
+        "goExistsStops:goUnconfirmedTagResumes"
+      ]
+    }
+  }
+}

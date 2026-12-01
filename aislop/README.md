@@ -64,6 +64,117 @@ from its own location (oxlint, biome, knip) are resolution-checked before
 the scan, biome must actually run, and an engine whose accepted findings
 all disappear is treated as suspected-stopped rather than fixed.
 
+## Optional `coverage` and `scope` checks (issues #59, #28, #54)
+
+The checker always prints a one-line `coverage:` summary (`supportedFiles`,
+`unsupportedFiles`, `dominantUnsupported`, and `languages` when present) on
+every run. In addition, callers can declare optional `coverage` and `scope`
+objects in `scripts/aislop-accepted.json`. When undeclared, existing behavior
+(including issue #49 unscored-language allowance) is preserved verbatim. Once
+declared, invalid schemas or unverifiable states fail closed (exit 1).
+
+```json
+{
+  "engines": ["format", "lint", "code-quality", "ai-slop", "security"],
+  "missingToolsAllowed": {},
+  "coverage": {
+    "requiredLanguages": ["Kotlin"],
+    "maxUnsupportedRatio": 0,
+    "allowedDominantUnsupported": []
+  },
+  "scope": {
+    "aislopVersion": "0.22.2",
+    "paths": ["scripts"],
+    "allowedDirs": ["scripts"],
+    "allowedExtensions": [".mjs", ".sh", ".json", ".md"],
+    "allowedTestPatterns": ["\\.test\\.mjs$"],
+    "forbidSuppressingConfigs": false,
+    "allowSuppressingConfigs": [],
+    "allowExcludedFiles": [
+      { "path": "scripts/legacy.min.mjs", "reason": "Third-party bundle" }
+    ]
+  },
+  "accepted": []
+}
+```
+
+### `coverage` (issue #28)
+
+- `requiredLanguages`: fails when `coverage.unsupportedFiles` is missing or
+  non-numeric, when `dominantUnsupported` matches a required language
+  (case-insensitive), when `report.coverage.languages` shows
+  `supported === 0` or `unsupported > 0` for a required language, or (when
+  `languages` is absent, as in aislop 0.20.1 / 0.22.2) when
+  `unsupportedFiles / (supportedFiles + unsupportedFiles)` exceeds
+  `maxUnsupportedRatio` (default `0` when `requiredLanguages` is set).
+- `maxUnsupportedRatio`: finite number in `[0, 1]`. Fails when
+  `unsupportedFiles` is missing or the ratio exceeds the limit.
+- `allowedDominantUnsupported`: fails when `dominantUnsupported` is non-null
+  and not in the list (case-insensitive).
+- **Specification limit (aislop 0.22.2)**: `aislop` counts every extension in
+  `SOURCE_EXTENSIONS` (including `.scala`, `.sc`, `.java`, `.go`, `.rs`,
+  `.rb`, `.cs`, `.c`/`.cpp`) in `supportedFiles`, and only reports
+  `UNSUPPORTED_CODE_EXTENSIONS` (such as Kotlin, Swift, Dart) in
+  `unsupportedFiles` / `dominantUnsupported`. Consequently, languages in
+  `SOURCE_EXTENSIONS` that lack a lint engine in aislop 0.22.2 (such as
+  Scala, verified empirically as `supportedFiles: 13, unsupportedFiles: 0,
+  dominantUnsupported: null`) do not trigger `unsupportedFiles` /
+  `dominantUnsupported`. Choose pilot repositories where `unsupportedFiles` /
+  `dominantUnsupported` actually fires (for example Kotlin).
+
+### `scope` (issue #54)
+
+Enumerates repository files via
+`git -c core.quotepath=false ls-files -z --cached --others --exclude-standard`
+(failing closed if `git ls-files` exits non-zero) and detects silent-exclusion
+traps matching `aislop 0.22.2`:
+
+- `aislopVersionMismatch`: fails if `scope.aislopVersion` differs from
+  `report.cliVersion`.
+- `aislopignore` (always on under `scope`): `.aislopignore` anywhere in the
+  repository is forbidden by default, independent of
+  `forbidSuppressingConfigs`. Permit it only with a non-empty `reason` in
+  `scope.allowExcludedFiles`.
+- `suppressingConfig` (opt-in, `forbidSuppressingConfigs` defaults to `false`):
+  when set to `true`, flags repository-wide configs that can suppress oxlint
+  (`eslint.config.*`, `.eslintrc*`, `*.d.ts`, `deno.json(c)`, `bunfig.toml`,
+  `bun.lock(b)`, `sst.config.ts`, `astro.config.*`) unless listed in
+  `allowSuppressingConfigs` or `allowExcludedFiles`. **False-positive note**:
+  standard TypeScript declaration files (`*.d.ts`) and ESLint/Deno/Bun configs
+  exist legitimately in many repositories; keep `forbidSuppressingConfigs` at
+  `false` unless you intend to audit and explicitly allowlist them.
+- `unsafeName`: flags characters quoted by git `core.quotepath=true`
+  (non-ASCII `>= U+0080`, `"`, `\`, control characters). Spaces and ordinary
+  ASCII symbols (`+`, `@`, `=`, etc.) are not flagged.
+- `symlink` / `lstatFailed`: rejects symlinks and non-regular files; missing
+  files fail unless listed by `git ls-files -z --deleted`.
+- `excludedDirectory`: when `allowedDirs` is set, rejects files whose parent
+  directory is outside `allowedDirs`; otherwise rejects all 57 built-in
+  `EXCLUDED_SOURCE_DIRECTORIES` of aislop 0.22.2.
+- `generatedArtifactName`: matches aislop 0.22.2
+  `GENERATED_ARTIFACT_FILE_PATTERNS` (`.min.(js|css|mjs|cjs)`,
+  `.bundle.(js|css|mjs|cjs)`, `.pnp(.loader).[mc]?js`).
+- `disallowedExtension`: when `allowedExtensions` is set, rejects extensions
+  outside the set; otherwise flags extensionless files and `.mts` / `.cts`.
+- `otherTestName`: matches aislop 0.22.2 `TEST_FILE_PATTERNS` (including C#
+  and C/C++ test names) unless matched by `allowedTestPatterns`.
+- `generatedMarker`: flags both directory path patterns
+  (`generated/`, `__generated__/`, `auto-generated/`, `metadata/generated/`,
+  `client-sdk/*/generated/`, `src-tauri/gen/`) and markers in the first 512
+  UTF-8 bytes (`isAutoGenerated`).
+
+### Remaining risks and opt-in rollout caveat
+
+- **Caller opt-in gap**: `coverage` and `scope` live in each caller's
+  `scripts/aislop-accepted.json`, which `actions/aislop-bootstrap-verify` does
+  not check. Repositories that upgrade to `aislop-check-v9` without declaring
+  `coverage` or `scope` keep backward-compatible behavior and do not gain
+  #28 / #54 protection until those fields are explicitly added and reviewed
+  during rollout.
+- Inline suppression comments (`/* eslint-disable */`), dependency changes in
+  `package.json`, and workflow edits remain outside `check-aislop.mjs`; guard
+  them via caller CI review and repository rulesets.
+
 ## How a caller repository adopts this
 
 1. Add aislop as a pinned devDependency (`"aislop": "0.20.1"`).
@@ -295,6 +406,16 @@ the check.
 file's SHA-256 differs from v7. A caller that moves `pin.ref` to v8 must
 re-copy `bootstrap.mjs` from v8; callers that stay on v6 or v7 change
 nothing.
+
+`aislop-check-v9` adds the optional `coverage` and `scope` checks to
+`check-aislop.mjs` without changing `bootstrap.mjs`, `verify-bootstrap.mjs`,
+`actions/aislop-bootstrap-verify`, or the 3-key pin contract. Roll out by
+piloting on repositories where `coverage` (e.g. Kotlin) and `scope` actually
+trigger RED -> GREEN, then updating caller pins; revert only the affected
+caller's pin PR to `aislop-check-v8` if an unexpected false positive occurs
+(never move or delete tags). Remember to declare `coverage` / `scope` in each
+caller's `scripts/aislop-accepted.json` during rollout, as undeclared callers
+do not activate the new guards.
 
 ## Running the tests in this repository
 

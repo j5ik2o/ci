@@ -61,3 +61,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s tests/esa-release-gate -v
+
+      - name: Caller fixture regression
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests/fixtures/esa-release-gate-caller/scripts -p 'test_*.py' -v

@@ -80,6 +80,7 @@ jobs:
           ref: ${{ inputs.sha }}
           path: .candidate
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Verify the pinned shared commit and candidate
         env:

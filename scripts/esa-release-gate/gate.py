@@ -91,6 +91,15 @@ class Located:
     end: int
 
 
+@dataclass(frozen=True)
+class Parents:
+    """The candidate commit, its parent count, and its first parent."""
+
+    candidate: str
+    count: int
+    parent: str
+
+
 def parse(version, release_only=True):
     """Return a sortable key for a SemVer string, or None when it is not one."""
     if not isinstance(version, str):
@@ -395,6 +404,21 @@ def _out(decision, facts, tag="", module=None):
     return output
 
 
+def _json_equal(left, right):
+    """Compare parsed JSON values while keeping bool distinct from int and float."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(left_item, right_item) for left_item, right_item in zip(left, right)
+        )
+    return type(left) is type(right) and left == right
+
+
 def _approved_release(language, facts, before, after):
     version = parse(after)
     if version is None:
@@ -413,7 +437,9 @@ def _approved_release(language, facts, before, after):
     elif language == "js":
         parent = json.loads(facts.parent)
         package = json.loads(facts.current)
-        if {**parent, "version": after} != package:
+        if not isinstance(parent, dict) or not isinstance(package, dict):
+            raise GateError(f"the commit must change only the version in {path}")
+        if not _json_equal(dict(parent, version=after), package):
             raise GateError(f"the commit must change only the version in {path}")
     elif language in ("java", "kotlin"):
         _, parent_newline = split_version_file(facts.parent)
@@ -690,10 +716,15 @@ def _collect(request, reader, trace):
     go_mod = reader.read_go_mod() if language == "go" else None
     proxy_list = ()
     if language == "go":
-        tag = f"v{version_of('go', current)}"
-        if tags.get(tag) != request.sha:
-            trace.append("proxy-list")
-            proxy_list = reader.read_proxy_versions()
+        after_version = version_of("go", current)
+        skips = request.mode == "tag" and (
+            parse(after_version) is None or version_of("go", parent) == after_version
+        )
+        if not skips:
+            tag = f"v{after_version}"
+            if tags.get(tag) != request.sha:
+                trace.append("proxy-list")
+                proxy_list = reader.read_proxy_versions()
 
     required_poms = None
     if language in REQUIRED:
@@ -827,7 +858,7 @@ class EvidenceReader(Reader):
 # --------------------------------------------------------------------------- git/gh reader
 
 
-def _run(argv, cwd=None, env=None):
+def _run(argv, cwd=None, env=None, text=True):
     try:
         result = subprocess.run(
             argv,
@@ -835,12 +866,16 @@ def _run(argv, cwd=None, env=None):
             env=env,
             check=False,
             capture_output=True,
-            text=True,
+            text=text,
         )
     except OSError as error:
         raise ReadError(f"could not run {argv[0]}: {error}") from error
     if result.returncode != 0:
-        raise ReadError(result.stderr.strip() or f"{argv[0]} failed")
+        if text:
+            message = result.stderr.strip()
+        else:
+            message = result.stderr.decode("utf-8", "replace").strip()
+        raise ReadError(message or f"{argv[0]} failed")
     return result.stdout
 
 
@@ -868,8 +903,18 @@ class GithubReader(Reader):
     def _git(self, *args):
         return _run(["git", "-C", self.candidate_dir, *args], env=self.env)
 
+    def _git_bytes(self, *args):
+        return _run(["git", "-C", self.candidate_dir, *args], env=self.env, text=False)
+
     def _gh(self, route):
         return _run(["gh", "api", route], env=self.env)
+
+    def _blob_text(self, spec):
+        data = self._git_bytes("show", spec)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ReadError(f"{spec} is not valid UTF-8") from error
 
     def read_ci_head(self):
         return _run(["git", "-C", self.ci_dir, "rev-parse", "HEAD"], env=self.env).strip()
@@ -909,34 +954,47 @@ class GithubReader(Reader):
         line = self._git("rev-list", "--parents", "-n", "1", self._sha()).split()
         if len(line) < 2:
             raise ReadError("the candidate has no parent")
-        return line[0], len(line) - 1, line[1]
+        return Parents(candidate=line[0], count=len(line) - 1, parent=line[1])
 
     def _sha(self):
         return self.sha
 
+    def _mode(self, commit, path):
+        listed = self._git("ls-tree", commit, "--", path)
+        if not listed.strip():
+            return None
+        return listed.split(None, 1)[0]
+
+    def _require_same_mode(self, before, after, path):
+        if self._mode(before, path) != self._mode(after, path):
+            raise GateError(f"{path} must not change its Git mode")
+
     def read_parent_version(self):
-        parent, _, _ = self._parent_sha()
+        parent = self._parent_sha().parent
         path = self.paths[language_for(self.repository)]
         # A readable parent tree with no path is confirmed absence.  A tree we
         # cannot read raises instead of turning into absence.
         listed = self._git("ls-tree", "--name-only", parent, "--", path)
         if not listed.strip():
             return None
-        return self._git("show", f"{parent}:{path}")
+        return self._blob_text(f"{parent}:{path}")
 
     def read_current_version(self):
         path = self.paths[language_for(self.repository)]
-        return self._git("show", f"{self._sha()}:{path}")
+        return self._blob_text(f"{self._sha()}:{path}")
 
     def read_changed_files(self):
-        parent, _, _ = self._parent_sha()
-        return tuple(
+        parent = self._parent_sha().parent
+        files = tuple(
             line for line in self._git("diff", "--name-only", parent, self._sha()).splitlines() if line
         )
+        path = self.paths[language_for(self.repository)]
+        if path in files:
+            self._require_same_mode(parent, self._sha(), path)
+        return files
 
     def read_parent_count(self):
-        _, count, _ = self._parent_sha()
-        return count
+        return self._parent_sha().count
 
     def read_on_main(self):
         out = self._gh(f"repos/{self.repository}/compare/{self._sha()}...main")
@@ -969,7 +1027,7 @@ class GithubReader(Reader):
         return out.split()[0]
 
     def read_merge_base(self, pull):
-        parent, _, _ = self._parent_sha()
+        parent = self._parent_sha().parent
         head = self.read_pull_head(pull)
         try:
             self._git("fetch", "--no-tags", "origin", head)
@@ -985,8 +1043,9 @@ class GithubReader(Reader):
                     for line in self._git("diff", "--name-only", base, head).splitlines()
                     if line
                 ]
-                before = self._git("show", f"{base}:{path}")
-                after = self._git("show", f"{head}:{path}")
+                self._require_same_mode(base, head, path)
+                before = self._blob_text(f"{base}:{path}")
+                after = self._blob_text(f"{head}:{path}")
             except ReadError:
                 # Leave whole_diff missing; the pure gate rejects a PR whose
                 # whole diff cannot be read.
@@ -995,7 +1054,7 @@ class GithubReader(Reader):
         return base
 
     def read_go_mod(self):
-        return self._git("show", f"{self._sha()}:{GO_MOD}").encode("utf-8")
+        return self._git_bytes("show", f"{self._sha()}:{GO_MOD}")
 
     def read_proxy_versions(self):
         module = expected_module(read_go_version(self.read_current_version()))
@@ -1007,12 +1066,12 @@ class GithubReader(Reader):
         return tuple(line for line in body.decode("utf-8").splitlines() if line)
 
     def read_pom_statuses(self, language):
-        candidate = version_of(language, self.read_current_version())
+        required_version, _ = REQUIRED[language]
         statuses = []
         for artifact in POM_ARTIFACTS[language]:
             url = (
                 f"https://repo1.maven.org/maven2/{GROUP_PATH}/{artifact}/"
-                f"{candidate}/{artifact}-{candidate}.pom"
+                f"{required_version}/{artifact}-{required_version}.pom"
             )
             statuses.append(_http_status(url))
         return tuple(statuses)

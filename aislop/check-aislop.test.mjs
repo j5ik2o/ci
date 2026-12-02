@@ -1559,6 +1559,9 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
         if (entry instanceof Error) throw entry;
         return entry;
       }
+      if (rel === ".aislopignore" && !files.includes(rel)) {
+        throw Object.assign(new Error("missing fixture"), { code: "ENOENT" });
+      }
       return { isSymbolicLink: () => false, isFile: () => true };
     },
     readHeader: (absPath) => {
@@ -1735,6 +1738,31 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
   });
 
   describe("B. #54 黙って外されるファイル・抑止設定（H1・H2・M2・M3・M5）", () => {
+    it("Git一覧にないルート .aislopignore も理由付き例外がなければ検出する", () => {
+      const rootIgnore = ".aislopignore";
+      const scope = { paths: ["scripts"] };
+      const report = okReportBase();
+      const files = ["scripts/ok.mjs"];
+      const unlisted = mockScopeDeps(files, {
+        lstatMap: { [rootIgnore]: { isSymbolicLink: () => true, isFile: () => false } },
+      });
+      const check = (config, deps) => checker.checkScopeIntegrity("/repo", config, report, deps);
+
+      assert.deepEqual(check(undefined, unlisted), []);
+      assert.match(check(scope, unlisted).join("\n"), /^aislopignore: \.aislopignore/);
+      assert.deepEqual(check({
+        ...scope,
+        allowExcludedFiles: [{ path: rootIgnore, reason: "fixed fixture exception" }],
+      }, unlisted), []);
+      assert.deepEqual(check(scope, mockScopeDeps(files)), []);
+      assert.match(check(scope, mockScopeDeps(files, {
+        lstatMap: {
+          [rootIgnore]: Object.assign(new Error("unreadable fixture"), { code: "EACCES" }),
+        },
+      })).join("\n"), /^lstatFailed: \.aislopignore/);
+      assert.equal(check(scope, mockScopeDeps([...files, rootIgnore])).length, 1);
+    });
+
     it("scope.paths は連続する区切りがあっても同じ相対ディレクトリを検査する", () => {
       const failures = checker.checkScopeIntegrity(
         "/repo",

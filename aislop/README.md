@@ -136,11 +136,11 @@ traps matching `aislop 0.22.2`:
 
 - `aislopVersionMismatch`: fails if `scope.aislopVersion` differs from
   `report.cliVersion`.
-- `aislopignore` (always on under `scope`): flags any `.aislopignore`
-  listed by the Git command above, independent of `scope.paths` and
-  `forbidSuppressingConfigs`. Permit a listed file with a non-empty
-  `reason` in `scope.allowExcludedFiles`. Git omits ignored untracked
-  files, so an ignored root `.aislopignore` can still affect an aislop scan.
+- `aislopignore` (always on under `scope`): checks the repository root
+  even when Git ignores its `.aislopignore`. It also flags other
+  `.aislopignore` files listed by the Git command above. Both checks run
+  regardless of `scope.paths` and `forbidSuppressingConfigs`. Permit a
+  file with a non-empty `reason` in `scope.allowExcludedFiles`.
 - `suppressingConfig` (opt-in, `forbidSuppressingConfigs` defaults to `false`):
   when set to `true`, flags repository-wide configs that can suppress oxlint
   (`eslint.config.*`, `.eslintrc*`, `*.d.ts`, `deno.json(c)`, `bunfig.toml`,

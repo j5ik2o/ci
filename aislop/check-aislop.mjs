@@ -710,6 +710,24 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
       entry.reason,
     ]),
   );
+  const flagAislopIgnore = (relPath) => {
+    failures.push(
+      `aislopignore: ${relPath}（.aislopignore による除外は scope 宣言時は既定禁止です。理由付きで allowExcludedFiles に登録しない限り通しません）`,
+    );
+  };
+  const rootIgnore = ".aislopignore";
+  if (!allFiles.includes(rootIgnore) && !allowExcludedMap.has(rootIgnore)) {
+    try {
+      lstat(path.join(root, rootIgnore));
+      flagAislopIgnore(rootIgnore);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        failures.push(
+          `lstatFailed: ${rootIgnore}（ファイル情報を取得できません: ${error.message}）`,
+        );
+      }
+    }
+  }
   const allowSuppressingSet = new Set(
     (scopeConfig.allowSuppressingConfigs ?? []).map(normalizeRelPath),
   );
@@ -779,9 +797,7 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
       }
     }
     if (isAislopIgnore) {
-      failures.push(
-        `aislopignore: ${relPath}（.aislopignore による除外は scope 宣言時は既定禁止です。理由付きで allowExcludedFiles に登録しない限り通しません）`,
-      );
+      flagAislopIgnore(relPath);
     }
     if (isSuppressingConfig) {
       failures.push(

@@ -32,6 +32,23 @@ jobs:
           bash tests/review-thread-resolution-smoke.sh
       - name: Review-thread smoke tests (jq 1.7)
         run: bash tests/review-thread-resolution-smoke-jq.sh 1.7
+      - name: Quint verify unit tests
+        run: python3 -m unittest -v actions/quint-verify/test_run_verify.py
+
+  quint-verify-smoke:
+    name: Smoke test quint-verify action
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run quint-verify action on fixture
+        uses: ./actions/quint-verify
+        with:
+          manifest: quint-verify.json
+          mode: full
+          working-directory: tests/quint-verify
 
   # The action always checks scripts/ at the workspace root, so this job checks
   # out the shared repository into .shared-ci and copies the fixture caller to the

@@ -5,8 +5,10 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -695,6 +697,277 @@ describe("終了の層の順序と全体タイマー（プルリクエスト #26
         await waitUntilDead(grandchildPid),
         `孫プロセス ${grandchildPid} が、転送の再送した信号で残っている`,
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("起動役の自己 SHA-256 照合（issue #52）", () => {
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const loadVerifySelfHash = async () => {
+    const mod = await import("./bootstrap.mjs");
+    assert.equal(
+      typeof mod.verifySelfHash,
+      "function",
+      "bootstrap.mjs が verifySelfHash を export していない",
+    );
+    return mod.verifySelfHash;
+  };
+  const sampleCopy = Buffer.from("// bootstrap copy\nconsole.log('ok');\n");
+  const samplePin = (bootstrapHash, ref = "aislop-check-v9") => ({
+    ref,
+    files: {
+      "bootstrap.mjs": bootstrapHash,
+      "check-aislop.mjs": sha256("check-aislop.mjs"),
+      "check-aislop.test.mjs": sha256("check-aislop.test.mjs"),
+    },
+  });
+
+  it("B1: 写しと pin.files['bootstrap.mjs'] が完全一致すれば 64 桁小文字 SHA-256 を返す", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b1-"));
+    try {
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, sampleCopy);
+      const expected = sha256(sampleCopy);
+      const actual = verifySelfHash(copyPath, samplePin(expected));
+      assert.equal(actual, expected);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B2: 写し末尾に 1 行追加すると両ハッシュを含む例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b2-"));
+    try {
+      const tampered = Buffer.concat([sampleCopy, Buffer.from("// tampered\n")]);
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, tampered);
+      const expected = sha256(sampleCopy);
+      const actual = sha256(tampered);
+      assert.throws(
+        () => verifySelfHash(copyPath, samplePin(expected)),
+        (error) => {
+          assert.match(error.message, /SHA-256 が.*合いません/);
+          assert.ok(error.message.includes(expected));
+          assert.ok(error.message.includes(actual));
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B3: 写し内部の 1 バイトを改変すると不一致の例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b3-"));
+    try {
+      const modified = Buffer.from(
+        sampleCopy.toString("utf8").replace("ok", "ng"),
+      );
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, modified);
+      const expected = sha256(sampleCopy);
+      const actual = sha256(modified);
+      assert.throws(
+        () => verifySelfHash(copyPath, samplePin(expected)),
+        (error) => {
+          assert.match(error.message, /SHA-256 が.*合いません/);
+          assert.ok(error.message.includes(expected));
+          assert.ok(error.message.includes(actual));
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B4: pin が新版で写しが旧版（v8 相当）のままなら pin.ref と両ハッシュを含む例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b4-"));
+    try {
+      const oldCopy = Buffer.from("// aislop-check-v8 bootstrap\n");
+      const newCopy = Buffer.from("// aislop-check-v9 bootstrap\n");
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, oldCopy);
+      const expected = sha256(newCopy);
+      const actual = sha256(oldCopy);
+      assert.throws(
+        () => verifySelfHash(copyPath, samplePin(expected, "aislop-check-v9")),
+        (error) => {
+          assert.ok(error.message.includes("aislop-check-v9"));
+          assert.ok(error.message.includes(expected));
+          assert.ok(error.message.includes(actual));
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B5: pin.files['bootstrap.mjs'] が欠落（未定義・null・空文字）なら fail-closed で例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b5-"));
+    try {
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, sampleCopy);
+      for (const value of [undefined, null, ""]) {
+        const pin = samplePin(value);
+        if (value === undefined) delete pin.files["bootstrap.mjs"];
+        assert.throws(
+          () => verifySelfHash(copyPath, pin),
+          /files\["bootstrap\.mjs"\] がありません/,
+          `value=${JSON.stringify(value)}`,
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B6: pin.files['bootstrap.mjs'] が形式不正（桁数違い・非 hex・接頭辞・末尾改行・数値）なら例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b6-"));
+    try {
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, sampleCopy);
+      const good = sha256(sampleCopy);
+      for (const [label, bad] of [
+        ["63桁", good.slice(1)],
+        ["65桁", `${good}0`],
+        ["非hex文字", `g${good.slice(1)}`],
+        ["sha256:接頭辞", `sha256:${good}`],
+        ["末尾改行", `${good}\n`],
+        ["数値", 12345],
+      ]) {
+        assert.throws(
+          () => verifySelfHash(copyPath, samplePin(bad)),
+          /64 桁小文字の SHA-256 ではありません/,
+          label,
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B7: pin.files['bootstrap.mjs'] が 64 桁大文字 hex なら小文字を促す例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b7-"));
+    try {
+      const copyPath = path.join(dir, "aislop-check-bootstrap.mjs");
+      writeFileSync(copyPath, sampleCopy);
+      const upper = sha256(sampleCopy).toUpperCase();
+      assert.throws(
+        () => verifySelfHash(copyPath, samplePin(upper)),
+        /小文字の 16 進数 64 桁で書いてください/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B8: 生バイト比較で LF 一致は通り、CRLF 化した写しは不一致で例外を投げる", async () => {
+    const verifySelfHash = await loadVerifySelfHash();
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b8-"));
+    try {
+      const lf = Buffer.from("line1\nline2\n");
+      const crlf = Buffer.from("line1\r\nline2\r\n");
+      const lfHash = sha256(lf);
+      const lfPath = path.join(dir, "lf.mjs");
+      const crlfPath = path.join(dir, "crlf.mjs");
+      writeFileSync(lfPath, lf);
+      writeFileSync(crlfPath, crlf);
+      assert.equal(verifySelfHash(lfPath, samplePin(lfHash)), lfHash);
+      assert.throws(
+        () => verifySelfHash(crlfPath, samplePin(lfHash)),
+        /SHA-256 が.*合いません/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const runBootstrapCli = (dir, { copyBytes, pin }) => {
+    const scriptsDir = path.join(dir, "scripts");
+    mkdirSync(scriptsDir, { recursive: true });
+    const copyPath = path.join(scriptsDir, "aislop-check-bootstrap.mjs");
+    const pinPath = path.join(scriptsDir, "aislop-check-pin.json");
+    writeFileSync(copyPath, copyBytes);
+    writeFileSync(pinPath, JSON.stringify(pin, null, 2));
+    const cacheDir = path.join(dir, "cache-unused");
+    const fetchLog = path.join(dir, "fetch-called.log");
+    const preloadPath = path.join(dir, "no-network.mjs");
+    writeFileSync(
+      preloadPath,
+      [
+        'import { appendFileSync } from "node:fs";',
+        `const logPath = ${JSON.stringify(fetchLog)};`,
+        "globalThis.fetch = async (url) => {",
+        '  appendFileSync(logPath, `${String(url)}\\n`);',
+        '  throw new Error("network blocked in test");',
+        "};",
+      ].join("\n"),
+    );
+    const child = spawnSync(
+      process.execPath,
+      ["--import", pathToFileURL(preloadPath).href, copyPath, "check"],
+      {
+        cwd: dir,
+        env: { ...process.env, AISLOP_CHECK_CACHE_DIR: cacheDir },
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    return {
+      status: child.status,
+      stderr: child.stderr,
+      cacheExists: existsSync(cacheDir),
+      fetchCalled: existsSync(fetchLog),
+    };
+  };
+
+  it("B9: CLI 起動時に改ざん写しを検出したら終了コード 1 で即終了し、キャッシュ未生成・ネットワーク未アクセス", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b9-"));
+    try {
+      const original = readFileSync(path.join(here, "bootstrap.mjs"));
+      const tampered = Buffer.concat([original, Buffer.from("// tampered\n")]);
+      const expected = sha256(original);
+      const actual = sha256(tampered);
+      const result = runBootstrapCli(dir, {
+        copyBytes: tampered,
+        pin: samplePin(expected),
+      });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /SHA-256 が.*合いません/);
+      assert.ok(result.stderr.includes(expected), result.stderr);
+      assert.ok(result.stderr.includes(actual), result.stderr);
+      assert.equal(result.cacheExists, false, "キャッシュが生成されてはならない");
+      assert.equal(result.fetchCalled, false, "ネットワークアクセスが発生してはならない");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("B10: CLI 起動時に bootstrap.mjs キー欠落なら終了コード 1 で即終了し、欠落メッセージを出力する", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-self-b10-"));
+    try {
+      const original = readFileSync(path.join(here, "bootstrap.mjs"));
+      const pin = samplePin(sha256(original));
+      delete pin.files["bootstrap.mjs"];
+      const result = runBootstrapCli(dir, {
+        copyBytes: original,
+        pin,
+      });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /files\["bootstrap\.mjs"\] がありません/);
+      assert.equal(result.cacheExists, false, "キャッシュが生成されてはならない");
+      assert.equal(result.fetchCalled, false, "ネットワークアクセスが発生してはならない");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

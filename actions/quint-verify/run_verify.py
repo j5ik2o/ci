@@ -297,10 +297,7 @@ def compute_affected_files(
     return affected
 
 
-def get_changed_files_from_git(
-    working_dir: Path,
-    base_ref: str,
-) -> Optional[set[Path]]:
+def _get_git_root(working_dir: Path) -> Optional[Path]:
     top = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=working_dir,
@@ -311,7 +308,34 @@ def get_changed_files_from_git(
     top_str = top.stdout.rstrip("\r\n")
     if top.returncode != 0 or not top_str:
         return None
-    git_root = Path(top_str).resolve()
+    return Path(top_str).resolve()
+
+
+def is_quint_verify_workflow(path: Path, repo_root: Path) -> bool:
+    resolved_root = repo_root.resolve()
+    resolved_path = (
+        path.resolve() if path.is_absolute() else (resolved_root / path).resolve()
+    )
+    try:
+        rel = resolved_path.relative_to(resolved_root)
+    except ValueError:
+        return False
+    return (
+        rel.parent == Path(".github/workflows")
+        and "quint-verify" in rel.name
+        and rel.suffix.lower() in (".yml", ".yaml")
+    )
+
+
+def get_changed_files_from_git(
+    working_dir: Path,
+    base_ref: str,
+    git_root: Optional[Path] = None,
+) -> Optional[set[Path]]:
+    if git_root is None:
+        git_root = _get_git_root(working_dir)
+    if git_root is None:
+        return None
 
     diff = subprocess.run(
         ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_ref}...HEAD"],
@@ -342,13 +366,16 @@ def select_entries(
     if mode == "full":
         return SelectionResult(entries=all_entries, reason="full mode")
 
+    git_root = _get_git_root(working_dir)
     if changed_files is None:
         if not base_ref:
             return SelectionResult(
                 entries=all_entries,
                 reason="base-ref is empty; falling back to all specs",
             )
-        changed_files = get_changed_files_from_git(working_dir, base_ref)
+        changed_files = get_changed_files_from_git(
+            working_dir, base_ref, git_root=git_root
+        )
         if changed_files is None:
             return SelectionResult(
                 entries=all_entries,
@@ -360,6 +387,13 @@ def select_entries(
         return SelectionResult(
             entries=all_entries,
             reason="manifest changed; falling back to all specs",
+        )
+
+    repo_root = git_root or working_dir.resolve()
+    if any(is_quint_verify_workflow(path, repo_root) for path in changed_files):
+        return SelectionResult(
+            entries=all_entries,
+            reason="quint-verify workflow changed; falling back to all specs",
         )
 
     entry_paths = [(working_dir / entry.spec).resolve() for entry in all_entries]

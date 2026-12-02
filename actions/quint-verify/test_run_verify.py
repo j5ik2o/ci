@@ -263,6 +263,62 @@ class TestQuintVerifySelection(unittest.TestCase):
         )
         self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
 
+    def test_extensionless_import_prefers_qnt_over_bare_file(self) -> None:
+        (self.repo / "c").write_text("unrelated bare file\n", encoding="utf-8")
+        base = _git_commit_all(self.repo, "add bare file c alongside c.qnt")
+
+        resolved = run_verify.resolve_import_path(self.repo / "b.qnt", "./c")
+        self.assertEqual(resolved, (self.repo / "c.qnt").resolve())
+
+        (self.repo / "c.qnt").write_text(
+            "module c { pure val X = 77 }\n", encoding="utf-8"
+        )
+        _git_commit_all(self.repo, "edit c.qnt with bare c present")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=base,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt"])
+
+    def test_git_diff_includes_old_path_on_rename(self) -> None:
+        subprocess.run(["git", "mv", "c.qnt", "c_renamed.qnt"], cwd=self.repo, check=True)
+        _git_commit_all(self.repo, "rename c.qnt")
+
+        changed = run_verify.get_changed_files_from_git(self.repo, self.base_sha)
+        self.assertIsNotNone(changed)
+        assert changed is not None
+        self.assertIn((self.repo / "c.qnt").resolve(), changed)
+        self.assertIn((self.repo / "c_renamed.qnt").resolve(), changed)
+
+    def test_git_diff_handles_non_ascii_paths(self) -> None:
+        jp_dir = self.repo / "仕様"
+        jp_dir.mkdir()
+        jp_spec = jp_dir / "確認.qnt"
+        jp_spec.write_text("module jp { pure val Z = 1 }\n", encoding="utf-8")
+        data = json.loads(self.manifest.read_text(encoding="utf-8"))
+        data["specs"].append(
+            {"spec": "仕様/確認.qnt", "invariant": "invJp", "max_steps": 3}
+        )
+        self.manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        base = _git_commit_all(self.repo, "add non-ascii spec")
+
+        jp_spec.write_text("module jp { pure val Z = 2 }\n", encoding="utf-8")
+        _git_commit_all(self.repo, "edit non-ascii spec")
+
+        entries = run_verify.load_manifest(self.manifest)
+        result = run_verify.select_entries(
+            entries=entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=base,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["仕様/確認.qnt"])
+
 
 class TestQuintVerifyExecution(unittest.TestCase):
     def test_server_endpoint_uses_127_0_0_1(self) -> None:

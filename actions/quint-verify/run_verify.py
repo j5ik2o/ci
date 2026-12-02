@@ -224,10 +224,15 @@ def parse_qnt_imports(source_text: str) -> ParsedImports:
 
 
 def resolve_import_path(importer: Path, import_target: str) -> Path:
+    if import_target.endswith(".qnt"):
+        return (importer.parent / import_target).resolve()
+    with_ext = importer.parent / f"{import_target}.qnt"
+    if with_ext.is_file():
+        return with_ext.resolve()
     base = importer.parent / import_target
-    if base.is_file() or import_target.endswith(".qnt"):
+    if base.is_file():
         return base.resolve()
-    return (importer.parent / f"{import_target}.qnt").resolve()
+    return with_ext.resolve()
 
 
 def build_reverse_dependency_graph(
@@ -303,12 +308,13 @@ def get_changed_files_from_git(
         text=True,
         check=False,
     )
-    if top.returncode != 0 or not top.stdout.strip():
+    top_str = top.stdout.rstrip("\r\n")
+    if top.returncode != 0 or not top_str:
         return None
-    git_root = Path(top.stdout.strip()).resolve()
+    git_root = Path(top_str).resolve()
 
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_ref}...HEAD"],
         cwd=working_dir,
         capture_output=True,
         text=True,
@@ -318,8 +324,7 @@ def get_changed_files_from_git(
         return None
 
     changed: set[Path] = set()
-    for line in diff.stdout.splitlines():
-        rel = line.strip()
+    for rel in diff.stdout.split("\0"):
         if rel:
             changed.add((git_root / rel).resolve())
     return changed

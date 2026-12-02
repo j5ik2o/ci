@@ -22,10 +22,26 @@ from typing import Iterable, Literal, Optional, Sequence
 
 Mode = Literal["pr", "full"]
 
-BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-IMPORT_EXPORT_FROM_RE = re.compile(
-    r'\b(?:import|export)\b[^"\n]*(?:\([^)]*\)[^"\n]*)?\bfrom\s+"([^"]+)"'
+COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/'
+)
+TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z0-9_]*|[(){}]')
+STATEMENT_KEYWORDS = frozenset(
+    {
+        "module",
+        "val",
+        "var",
+        "def",
+        "pure",
+        "action",
+        "temporal",
+        "type",
+        "const",
+        "assume",
+        "run",
+        "import",
+        "export",
+    }
 )
 
 
@@ -133,27 +149,90 @@ def load_manifest(manifest_path: Path) -> tuple[SpecEntry, ...]:
     return tuple(entries)
 
 
-def parse_qnt_imports(source_text: str) -> tuple[str, ...]:
-    stripped = BLOCK_COMMENT_RE.sub("", source_text)
-    stripped = LINE_COMMENT_RE.sub("", stripped)
-    return tuple(match.group(1) for match in IMPORT_EXPORT_FROM_RE.finditer(stripped))
+@dataclass(frozen=True)
+class ParsedImports:
+    targets: tuple[str, ...]
+    uncertain: bool
+
+
+@dataclass(frozen=True)
+class DependencyGraph:
+    reverse_deps: dict[Path, set[Path]]
+    unresolved_reason: Optional[str] = None
+
+
+def strip_qnt_comments(source_text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith('"'):
+            return token
+        return " "
+
+    return COMMENT_OR_STRING_RE.sub(_replace, source_text)
+
+
+def parse_qnt_imports(source_text: str) -> ParsedImports:
+    stripped = strip_qnt_comments(source_text)
+    tokens = TOKEN_RE.findall(stripped)
+
+    targets: list[str] = []
+    uncertain = False
+    i = 0
+    n = len(tokens)
+
+    while i < n:
+        tok = tokens[i]
+        if tok in ("import", "export"):
+            i += 1
+            depth = 0
+            while i < n:
+                cur = tokens[i]
+                if cur == "(":
+                    depth += 1
+                elif cur == ")":
+                    if depth > 0:
+                        depth -= 1
+                    else:
+                        uncertain = True
+                        break
+                elif depth == 0 and cur in ("{", "}"):
+                    break
+                elif depth == 0 and cur in STATEMENT_KEYWORDS:
+                    break
+                elif depth == 0 and cur == "from":
+                    if i + 1 < n and tokens[i + 1].startswith('"'):
+                        raw_str = tokens[i + 1]
+                        targets.append(raw_str[1:-1])
+                        i += 2
+                    else:
+                        uncertain = True
+                        i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+
+    standalone_from_count = sum(
+        1
+        for idx, tok in enumerate(tokens)
+        if tok == "from" and idx + 1 < n and tokens[idx + 1].startswith('"')
+    )
+    if standalone_from_count != len(targets):
+        uncertain = True
+
+    return ParsedImports(targets=tuple(targets), uncertain=uncertain)
 
 
 def resolve_import_path(importer: Path, import_target: str) -> Path:
     base = importer.parent / import_target
-    if base.is_file():
+    if base.is_file() or import_target.endswith(".qnt"):
         return base.resolve()
-    if not import_target.endswith(".qnt"):
-        with_ext = importer.parent / f"{import_target}.qnt"
-        if with_ext.is_file():
-            return with_ext.resolve()
-        return with_ext.resolve()
-    return base.resolve()
+    return (importer.parent / f"{import_target}.qnt").resolve()
 
 
 def build_reverse_dependency_graph(
     entry_paths: Iterable[Path],
-) -> dict[Path, set[Path]]:
+) -> DependencyGraph:
     reverse_deps: dict[Path, set[Path]] = {}
     visited: set[Path] = set()
     queue: deque[Path] = deque()
@@ -169,15 +248,25 @@ def build_reverse_dependency_graph(
         if not current.is_file():
             continue
         text = current.read_text(encoding="utf-8")
-        for target in parse_qnt_imports(text):
+        parsed = parse_qnt_imports(text)
+        if parsed.uncertain:
+            return DependencyGraph(
+                reverse_deps=reverse_deps,
+                unresolved_reason=f"could not reliably parse imports in {current.name}",
+            )
+        for target in parsed.targets:
             dep = resolve_import_path(current, target)
+            if not dep.is_file():
+                return DependencyGraph(
+                    reverse_deps=reverse_deps,
+                    unresolved_reason=f"could not resolve import '{target}' in {current.name}",
+                )
             reverse_deps.setdefault(dep, set()).add(current)
             if dep not in visited:
                 visited.add(dep)
-                if dep.is_file():
-                    queue.append(dep)
+                queue.append(dep)
 
-    return reverse_deps
+    return DependencyGraph(reverse_deps=reverse_deps)
 
 
 def compute_affected_files(
@@ -269,8 +358,13 @@ def select_entries(
         )
 
     entry_paths = [(working_dir / entry.spec).resolve() for entry in all_entries]
-    reverse_deps = build_reverse_dependency_graph(entry_paths)
-    affected = compute_affected_files(changed_files, reverse_deps)
+    graph = build_reverse_dependency_graph(entry_paths)
+    if graph.unresolved_reason is not None:
+        return SelectionResult(
+            entries=all_entries,
+            reason=f"{graph.unresolved_reason}; falling back to all specs",
+        )
+    affected = compute_affected_files(changed_files, graph.reverse_deps)
 
     selected = tuple(
         entry
@@ -361,7 +455,7 @@ def run_single_spec(
         "verify",
         f"--max-steps={max_steps}",
         f"--invariant={entry.invariant}",
-        f"--server-endpoint=localhost:{port}",
+        f"--server-endpoint=127.0.0.1:{port}",
     ]
     if entry.main:
         cmd.append(f"--main={entry.main}")

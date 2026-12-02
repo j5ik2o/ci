@@ -198,8 +198,102 @@ class TestQuintVerifySelection(unittest.TestCase):
         self.assertEqual(entry_other.effective_max_steps("full"), 4)
         self.assertEqual(entry_other.effective_timeout_sec("full"), 60)
 
+    def test_multiline_nested_import_with_string_comment_tokens(self) -> None:
+        (self.repo / "a.qnt").write_text(
+            'module a {\n'
+            '  import b(\n'
+            '    URL = "https://example.com//path/*ok*/)",\n'
+            '    NESTED = f(g(1, 2))\n'
+            '  ).*\n'
+            '    from "./b"\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        base = _git_commit_all(self.repo, "multiline import in a.qnt")
+
+        (self.repo / "c.qnt").write_text(
+            "module c { pure val X = 99 }\n", encoding="utf-8"
+        )
+        _git_commit_all(self.repo, "edit c.qnt")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=base,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt"])
+
+    def test_unresolvable_import_falls_back_to_all_entries(self) -> None:
+        (self.repo / "a.qnt").write_text(
+            'module a {\n  import missing.* from "./does_not_exist"\n}\n',
+            encoding="utf-8",
+        )
+        base = _git_commit_all(self.repo, "add unresolvable import")
+
+        (self.repo / "README.md").write_text("# touch\n", encoding="utf-8")
+        _git_commit_all(self.repo, "edit README")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=base,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
+
+    def test_unparseable_from_clause_falls_back_to_all_entries(self) -> None:
+        (self.repo / "a.qnt").write_text(
+            'module a {\n  val x = from "./b"\n}\n',
+            encoding="utf-8",
+        )
+        base = _git_commit_all(self.repo, "add ambiguous from clause")
+
+        (self.repo / "README.md").write_text("# touch again\n", encoding="utf-8")
+        _git_commit_all(self.repo, "edit README")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=base,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
+
 
 class TestQuintVerifyExecution(unittest.TestCase):
+    def test_server_endpoint_uses_127_0_0_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / "ok.qnt").write_text("module ok {}\n", encoding="utf-8")
+            argv_record = work / "argv.json"
+            fake_quint = work / "fake-quint"
+            fake_quint.write_text(
+                f"""#!{sys.executable}
+import json, pathlib, sys
+pathlib.Path({str(argv_record)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+""",
+                encoding="utf-8",
+            )
+            fake_quint.chmod(fake_quint.stat().st_mode | stat.S_IXUSR)
+
+            entry = run_verify.SpecEntry(spec="ok.qnt", invariant="inv", max_steps=3)
+            result = run_verify.run_single_spec(
+                entry=entry,
+                working_dir=work,
+                mode="pr",
+                quint_bin=str(fake_quint),
+            )
+            self.assertEqual(result.exit_code, 0)
+            recorded_argv = json.loads(argv_record.read_text(encoding="utf-8"))
+            endpoint_args = [
+                arg for arg in recorded_argv if arg.startswith("--server-endpoint=")
+            ]
+            self.assertEqual(len(endpoint_args), 1)
+            self.assertRegex(endpoint_args[0], r"^--server-endpoint=127\.0\.0\.1:\d+$")
     def test_timeout_kills_process_group_and_cleans_tempdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()

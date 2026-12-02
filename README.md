@@ -268,7 +268,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  quint-verify:
+  quint-verify-pr:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -276,19 +277,42 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: j5ik2o/ci/actions/quint-verify@v1
+      - uses: j5ik2o/ci/actions/quint-verify@<commit-sha>
         with:
           manifest: quint-verify.json
-          mode: ${{ github.event_name == 'pull_request' && 'pr' || 'full' }}
+          mode: pr
           base-ref: ${{ github.event.pull_request.base.sha }}
+          working-directory: .
+
+  quint-verify-full:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: j5ik2o/ci/actions/quint-verify@<commit-sha>
+        with:
+          manifest: quint-verify.json
+          mode: full
           working-directory: .
 ```
 
+Pin a merged commit SHA (or a new release tag cut after this action is merged);
+existing `v1` and `v2` tags do not include `actions/quint-verify`.
+
+Set job `timeout-minutes` according to mode because specs within a single job
+run serially with per-spec `timeout_sec` (default `60`s): use `timeout-minutes: 15`
+for `mode: pr` diff jobs, and `timeout-minutes: 45` (or split manifests across a
+strategy matrix so each shard runs in its own VM) for scheduled `mode: full` runs.
+
 In `pr` mode, the runner computes the reverse transitive closure of `import` and
 `export ... from "..."` dependencies from `git diff --name-only <base-ref>...HEAD`
-and runs only affected manifest entries. If the manifest itself changed or
-`base-ref` cannot be resolved, it falls back to running all entries. If no
-manifest entries are affected, it exits `0`.
+and runs only affected manifest entries. If the manifest itself changed,
+`base-ref` cannot be resolved, or any `.qnt` import cannot be reliably parsed or
+resolved, it falls back to running all entries. If no manifest entries are
+affected, it exits `0`.
 
 Manifest format (`quint-verify.json`):
 

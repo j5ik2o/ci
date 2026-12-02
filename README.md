@@ -250,6 +250,98 @@ result) are specified in `aislop/README.md`.
 node --test aislop/check-aislop.test.mjs
 ```
 
+## Quint Verify
+
+Use `j5ik2o/ci/actions/quint-verify` to run bounded model checking with
+`quint verify` (Apalache). The composite action sets up Temurin JDK 21, Node.js,
+and `@informalsystems/quint`, caches `~/.quint` per OS, architecture, Quint
+version, and Apalache version, and executes specs serially inside temporary
+directories with dynamic ports and process-group cleanup.
+
+```yaml
+name: Quint Verify
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+
+jobs:
+  quint-verify-pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: j5ik2o/ci/actions/quint-verify@<commit-sha>
+        with:
+          manifest: quint-verify.json
+          mode: pr
+          base-ref: ${{ github.event.pull_request.base.sha }}
+          working-directory: .
+
+  quint-verify-full:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: j5ik2o/ci/actions/quint-verify@<commit-sha>
+        with:
+          manifest: quint-verify.json
+          mode: full
+          working-directory: .
+```
+
+Pin a merged commit SHA (or a new release tag cut after this action is merged);
+existing `v1` and `v2` tags do not include `actions/quint-verify`.
+
+Set job `timeout-minutes` according to mode because specs within a single job
+run serially with per-spec `timeout_sec` (default `60`s): use `timeout-minutes: 15`
+for `mode: pr` diff jobs, and `timeout-minutes: 45` (or split manifests across a
+strategy matrix so each shard runs in its own VM) for scheduled `mode: full` runs.
+
+In `pr` mode, the runner computes the reverse transitive closure of `import` and
+`export ... from "..."` dependencies from `git diff --name-only <base-ref>...HEAD`
+and runs only affected manifest entries. If the manifest itself changed, a
+`.github/workflows/*quint-verify*.yml` or `.yaml` workflow file changed,
+`base-ref` cannot be resolved, or any `.qnt` import cannot be reliably parsed or
+resolved, it falls back to running all entries. If no manifest entries are
+affected, it exits `0`.
+
+Manifest format (`quint-verify.json`):
+
+```json
+{
+  "specs": [
+    {
+      "spec": "specs/example.qnt",
+      "main": "example",
+      "invariant": "safetyInv",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    }
+  ]
+}
+```
+
+- `spec` (required): path to the `.qnt` file relative to `working-directory`.
+- `invariant` (required): invariant name passed to `--invariant`.
+- `max_steps` (required): positive integer passed to `--max-steps` in `pr` mode
+  (and in `full` mode when `full_max_steps` is omitted).
+- `main` (optional): module name passed to `--main`.
+- `timeout_sec` (optional, default `60`): per-spec timeout in seconds.
+- `full_max_steps` (optional): `--max-steps` override used in `full` mode.
+- `full_timeout_sec` (optional): per-spec timeout override used in `full` mode.
+
 ## Validation
 
 ```bash

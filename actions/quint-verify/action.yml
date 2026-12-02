@@ -1,0 +1,77 @@
+name: Quint Verify
+description: Run Quint Apalache verification with JDK 21, ~/.quint cache, isolated temp dirs, dynamic ports, and PR reverse-import closure.
+inputs:
+  manifest:
+    description: Path to the quint-verify JSON manifest (relative to working-directory or absolute).
+    required: false
+    default: quint-verify.json
+  mode:
+    description: Execution mode ('pr' for diff + reverse-import closure, 'full' for all specs).
+    required: false
+    default: pr
+  base-ref:
+    description: Git base ref or SHA for PR diff comparison.
+    required: false
+    default: ${{ github.event.pull_request.base.sha }}
+  quint-version:
+    description: Version of @informalsystems/quint to install if not already on PATH.
+    required: false
+    default: "0.32.0"
+  apalache-version:
+    description: Version of Apalache distribution cached under ~/.quint.
+    required: false
+    default: "0.56.1"
+  java-version:
+    description: Temurin JDK major version for Apalache.
+    required: false
+    default: "21"
+  working-directory:
+    description: Directory containing the manifest and Quint specifications.
+    required: false
+    default: "."
+runs:
+  using: composite
+  steps:
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Install Quint
+      shell: bash
+      env:
+        QUINT_VERSION: ${{ inputs.quint-version }}
+      run: |
+        if command -v quint >/dev/null 2>&1 && [ "$(quint --version 2>/dev/null || true)" = "$QUINT_VERSION" ]; then
+          echo "Reusing quint $QUINT_VERSION at $(command -v quint)"
+          exit 0
+        fi
+        npm install -g "@informalsystems/quint@${QUINT_VERSION}"
+
+    - name: Cache Quint Apalache distribution
+      uses: actions/cache@v4
+      with:
+        path: ~/.quint
+        key: quint-apalache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.quint-version }}-${{ inputs.apalache-version }}
+
+    - name: Run Quint verify
+      shell: bash
+      env:
+        QUINT_VERIFY_MANIFEST: ${{ inputs.manifest }}
+        QUINT_VERIFY_MODE: ${{ inputs.mode }}
+        QUINT_VERIFY_BASE_REF: ${{ inputs.base-ref }}
+        QUINT_VERIFY_APALACHE_VERSION: ${{ inputs.apalache-version }}
+        QUINT_VERIFY_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/run_verify.py" \
+          --manifest "$QUINT_VERIFY_MANIFEST" \
+          --mode "$QUINT_VERIFY_MODE" \
+          --base-ref "$QUINT_VERIFY_BASE_REF" \
+          --apalache-version "$QUINT_VERIFY_APALACHE_VERSION" \
+          --working-directory "$QUINT_VERIFY_WORKING_DIRECTORY"

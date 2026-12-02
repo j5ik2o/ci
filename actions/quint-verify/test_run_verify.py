@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Unit tests for actions/quint-verify/run_verify.py."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_verify  # noqa: E402
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo_dir,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=repo_dir,
+        check=True,
+    )
+
+
+def _git_commit_all(repo_dir: Path, message: str) -> str:
+    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo_dir, check=True)
+    rev = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return rev.stdout.strip()
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class TestQuintVerifySelection(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmpdir.name).resolve()
+        _init_git_repo(self.repo)
+
+        (self.repo / "c.qnt").write_text(
+            "module c { pure val X = 1 }\n", encoding="utf-8"
+        )
+        (self.repo / "b.qnt").write_text(
+            'module b {\n  export c.* from "./c"\n}\n', encoding="utf-8"
+        )
+        (self.repo / "a.qnt").write_text(
+            'module a {\n  // import ignored.* from "./other"\n  import b.* from "./b"\n}\n',
+            encoding="utf-8",
+        )
+        (self.repo / "other.qnt").write_text(
+            "module other { pure val Y = 2 }\n", encoding="utf-8"
+        )
+        (self.repo / "README.md").write_text("# repo\n", encoding="utf-8")
+
+        self.manifest = self.repo / "quint-verify.json"
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "specs": [
+                        {
+                            "spec": "a.qnt",
+                            "invariant": "invA",
+                            "max_steps": 5,
+                            "timeout_sec": 30,
+                            "full_max_steps": 10,
+                            "full_timeout_sec": 90,
+                        },
+                        {
+                            "spec": "other.qnt",
+                            "invariant": "invOther",
+                            "max_steps": 4,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.base_sha = _git_commit_all(self.repo, "initial")
+        self.entries = run_verify.load_manifest(self.manifest)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def test_direct_qnt_change_selects_only_that_spec(self) -> None:
+        (self.repo / "other.qnt").write_text(
+            "module other { pure val Y = 3 }\n", encoding="utf-8"
+        )
+        _git_commit_all(self.repo, "edit other.qnt")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=self.base_sha,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["other.qnt"])
+
+    def test_transitive_import_closure_selects_dependent_spec(self) -> None:
+        (self.repo / "c.qnt").write_text(
+            "module c { pure val X = 2 }\n", encoding="utf-8"
+        )
+        _git_commit_all(self.repo, "edit c.qnt")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=self.base_sha,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt"])
+
+    def test_manifest_change_falls_back_to_all_entries(self) -> None:
+        data = json.loads(self.manifest.read_text(encoding="utf-8"))
+        data["specs"][1]["max_steps"] = 6
+        self.manifest.write_text(json.dumps(data), encoding="utf-8")
+        _git_commit_all(self.repo, "edit manifest")
+
+        entries = run_verify.load_manifest(self.manifest)
+        result = run_verify.select_entries(
+            entries=entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=self.base_sha,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
+
+    def test_unresolvable_base_ref_falls_back_to_all_entries(self) -> None:
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref="0000000000000000000000000000000000000000",
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
+
+    def test_unrelated_file_change_skips_with_zero_entries(self) -> None:
+        (self.repo / "README.md").write_text("# updated\n", encoding="utf-8")
+        _git_commit_all(self.repo, "edit README")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=self.base_sha,
+        )
+        self.assertEqual(result.entries, ())
+
+        rc = run_verify.main(
+            [
+                "--manifest",
+                str(self.manifest),
+                "--mode",
+                "pr",
+                "--base-ref",
+                self.base_sha,
+                "--working-directory",
+                str(self.repo),
+                "--quint-bin",
+                "/nonexistent/quint",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+    def test_full_mode_uses_full_overrides(self) -> None:
+        entry_a, entry_other = self.entries
+        self.assertEqual(entry_a.effective_max_steps("pr"), 5)
+        self.assertEqual(entry_a.effective_timeout_sec("pr"), 30)
+        self.assertEqual(entry_a.effective_max_steps("full"), 10)
+        self.assertEqual(entry_a.effective_timeout_sec("full"), 90)
+        self.assertEqual(entry_other.effective_max_steps("full"), 4)
+        self.assertEqual(entry_other.effective_timeout_sec("full"), 60)
+
+
+class TestQuintVerifyExecution(unittest.TestCase):
+    def test_timeout_kills_process_group_and_cleans_tempdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            spec_file = work / "slow.qnt"
+            spec_file.write_text("module slow {}\n", encoding="utf-8")
+
+            child_pid_file = work / "grandchild.pid"
+            cwd_record_file = work / "cwd.txt"
+            fake_quint = work / "fake-quint"
+            fake_quint.write_text(
+                f"""#!{sys.executable}
+import os, pathlib, signal, subprocess, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path({str(cwd_record_file)!r}).write_text(os.getcwd(), encoding="utf-8")
+pathlib.Path("_apalache-out").mkdir(exist_ok=True)
+(pathlib.Path("_apalache-out") / "artifact.txt").write_text("temp", encoding="utf-8")
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+)
+pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(60)
+""",
+                encoding="utf-8",
+            )
+            fake_quint.chmod(fake_quint.stat().st_mode | stat.S_IXUSR)
+
+            entry = run_verify.SpecEntry(
+                spec="slow.qnt",
+                invariant="inv",
+                max_steps=3,
+                timeout_sec=1,
+            )
+
+            result = run_verify.run_single_spec(
+                entry=entry,
+                working_dir=work,
+                mode="pr",
+                quint_bin=str(fake_quint),
+                grace_sec=0.3,
+            )
+
+            self.assertTrue(result.timed_out)
+            self.assertEqual(result.exit_code, 124)
+
+            # Verify grandchild in the process group was terminated by killpg(SIGKILL)
+            self.assertTrue(child_pid_file.is_file())
+            grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and _is_pid_alive(grandchild_pid):
+                time.sleep(0.05)
+            self.assertFalse(
+                _is_pid_alive(grandchild_pid),
+                f"grandchild pid {grandchild_pid} survived timeout cleanup",
+            )
+
+            # Verify execution ran inside an isolated temp dir that was removed
+            recorded_cwd = Path(cwd_record_file.read_text(encoding="utf-8").strip())
+            self.assertNotEqual(recorded_cwd, work)
+            self.assertFalse(recorded_cwd.exists())
+            self.assertFalse((work / "_apalache-out").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

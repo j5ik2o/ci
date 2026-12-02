@@ -279,6 +279,13 @@ export const EXCLUDED_SOURCE_DIRECTORIES = [
 const EXCLUDED_SOURCE_DIRECTORY_SET = new Set(
   EXCLUDED_SOURCE_DIRECTORIES.map((dir) => dir.toLowerCase()),
 );
+// aislop 0.22.2 の NON_PRUNED_TEST_DIRECTORIES（src/utils/source-file-policy.ts）。
+const NON_PRUNED_TEST_DIRECTORIES = new Set([
+  "tests", "test", "__tests__", "__test__", "spec", "__mocks__", "test_data", "e2e",
+]);
+const TEST_EXCLUDED_DIRECTORY_SET = new Set(
+  EXCLUDED_SOURCE_DIRECTORIES.filter((dir) => !NON_PRUNED_TEST_DIRECTORIES.has(dir)),
+);
 const JVM_SOURCE_ROOT_PATTERN = /(?:^|\/)src\/[^/]+\/(?:java|kotlin|scala)\//;
 
 /** aislop 0.22.2 の `GENERATED_ARTIFACT_FILE_PATTERNS`（dist/cli.js:6785-6789）の写し。 */
@@ -309,6 +316,18 @@ export const TEST_FILE_PATTERNS = [
   /(?:^|\/)[^/]+_tests?\.(?:c|cc|cpp|cxx)$/i,
   /(?:^|\/)test_[^/]+\.(?:c|cc|cpp|cxx)$/i,
 ];
+
+function classifyScopePath(relPath, parentDir) {
+  const isTest = TEST_FILE_PATTERNS.some((pattern) => pattern.test(relPath));
+  const excludedDirs = isTest ? TEST_EXCLUDED_DIRECTORY_SET : EXCLUDED_SOURCE_DIRECTORY_SET;
+  const normalizedPath = relPath.toLowerCase();
+  const jvmRoot = JVM_SOURCE_ROOT_PATTERN.exec(normalizedPath);
+  const directoryPath = jvmRoot
+    ? normalizedPath.slice(0, jvmRoot.index + jvmRoot[0].length)
+    : parentDir.toLowerCase();
+  const excludedDirectory = directoryPath.split("/").find((segment) => excludedDirs.has(segment));
+  return { isTest, excludedDirectory };
+}
 
 /**
  * git の `core.quotepath=true` が実際に引用する文字（非 ASCII >= U+0080・`"`・`\`・制御文字）。
@@ -843,17 +862,10 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
         `excludedDirectory: ${relPath}（親ディレクトリ "${dir || "."}" は allowedDirs に含まれません）`,
       );
     }
-    const normalizedPath = relPath.toLowerCase();
-    const jvmRoot = JVM_SOURCE_ROOT_PATTERN.exec(normalizedPath);
-    const builtInDir = jvmRoot
-      ? normalizedPath.slice(0, jvmRoot.index + jvmRoot[0].length)
-      : dir.toLowerCase();
-    const matchedDir = builtInDir.split("/").find((segment) =>
-      EXCLUDED_SOURCE_DIRECTORY_SET.has(segment),
-    );
-    if (matchedDir !== undefined) {
+    const { isTest, excludedDirectory } = classifyScopePath(relPath, dir);
+    if (excludedDirectory !== undefined) {
       failures.push(
-        `excludedDirectory: ${relPath}（aislop の組込み除外ディレクトリ "${matchedDir}" を含みます）`,
+        `excludedDirectory: ${relPath}（aislop の組込み除外ディレクトリ "${excludedDirectory}" を含みます）`,
       );
     }
 
@@ -879,7 +891,7 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
 
     // M2: otherTestName（C#/C/C++ 含む TEST_FILE_PATTERNS）
     if (
-      TEST_FILE_PATTERNS.some((re) => re.test(relPath)) &&
+      isTest &&
       !allowedTestRegexes.some((re) => re.test(relPath))
     ) {
       failures.push(

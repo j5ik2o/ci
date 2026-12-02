@@ -1738,6 +1738,38 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
   });
 
   describe("B. #54 黙って外されるファイル・抑止設定（H1・H2・M2・M3・M5）", () => {
+    it("テスト名に一致したファイルだけテスト用の組み込み除外を使う", () => {
+      const e2e = "e2e/smoke/prod-smoke.spec.ts";
+      const rust = "backend/tests/activity_authority_red_test.rs";
+      const fixture = "scripts/fixtures/value.mjs";
+      const fixtureTest = "scripts/fixtures/value.spec.ts";
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        { allowedTestPatterns: ["\\.spec\\.ts$"] },
+        okReportBase(),
+        mockScopeDeps([e2e, rust, fixture, fixtureTest]),
+      );
+      assert.deepEqual(failures.map((failure) => failure.split("（")[0]), [
+        `excludedDirectory: ${rust}`,
+        `excludedDirectory: ${fixture}`,
+        `excludedDirectory: ${fixtureTest}`,
+      ]);
+    });
+
+    it("src/test/java の test セグメントは Java のテスト名規則に従う", () => {
+      const files = ["Foo_test.java", "Foo.test.java", "FooTest.java"].map(
+        (name) => `module/src/test/java/com/example/${name}`,
+      );
+      const failures = checker.checkScopeIntegrity(
+        "/repo", {}, okReportBase(), mockScopeDeps(files),
+      );
+      assert.deepEqual(failures.map((failure) => failure.split("（")[0]), [
+        `otherTestName: ${files[0]}`,
+        `otherTestName: ${files[1]}`,
+        `excludedDirectory: ${files[2]}`,
+      ]);
+    });
+
     it("許可リストに含まれても組み込み除外ディレクトリと対象外拡張子を検出する", () => {
       const files = ["scripts/fixtures/value.mjs", "scripts/value.mts"];
       const scope = {

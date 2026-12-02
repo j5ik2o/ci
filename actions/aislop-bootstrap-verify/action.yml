@@ -9,6 +9,9 @@ runs:
   steps:
     - id: verify
       shell: bash
+      env:
+        NODE_OPTIONS: ""
+        BASH_ENV: ""
       run: |
         status=0
         node "$GITHUB_ACTION_PATH/../../aislop/verify-bootstrap.mjs" "$GITHUB_WORKSPACE" || status=$?

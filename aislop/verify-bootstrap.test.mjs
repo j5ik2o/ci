@@ -644,11 +644,47 @@ describe("取得の既定の実装", () => {
     }
   });
 
-  it("本文が空なら、ハッシュが合わず赤", async (t) => {
+  it("本文が空の HTTP 200 は fetch-failed で赤", async (t) => {
     const fake = fakeFetch({
       intercept: () => new Response("", { status: 200 }),
     });
-    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "copy-mismatch");
+    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "fetch-failed");
+  });
+
+  it("写しが空・pin の 3 キーが空ハッシュ・応答が 3 つとも空 HTTP 200 でも fetch-failed で赤（素通りしない）", async (t) => {
+    const emptyHash = sha256(Buffer.alloc(0));
+    const pin = {
+      ref: REF,
+      files: Object.fromEntries(NAMES.map((name) => [name, emptyHash])),
+    };
+    const root = makeCaller(t, { copy: Buffer.alloc(0), pin });
+    const fake = fakeFetch({
+      intercept: () => new Response("", { status: 200 }),
+    });
+    assertRed(await run(t, root, fake.fetchImpl), "fetch-failed");
+  });
+
+  it("fetch 呼び出しに redirect: 'error' を渡し、リダイレクト例外は fetch-failed で赤", async (t) => {
+    const observedRedirects = [];
+    const okFake = fakeFetch({
+      intercept: (_url, init) => {
+        observedRedirects.push(init?.redirect);
+        return undefined;
+      },
+    });
+    assertGreen(await run(t, makeCaller(t), okFake.fetchImpl));
+    assert.deepEqual(observedRedirects, ["error", "error", "error"]);
+
+    const redirectFake = fakeFetch({
+      intercept: (_url, init) => {
+        assert.equal(init?.redirect, "error");
+        throw new TypeError("redirect mode is set to error");
+      },
+    });
+    assertRed(
+      await run(t, makeCaller(t), redirectFake.fetchImpl),
+      "fetch-failed",
+    );
   });
 
   it("ネットワークの例外は赤", async (t) => {
@@ -943,6 +979,17 @@ function actionRunScript(yaml) {
 describe("アクション actions/aislop-bootstrap-verify", () => {
   it("入力を持たない", () => {
     assert.doesNotMatch(readAction(), /^inputs\s*:/m);
+  });
+
+  it("verify ステップで NODE_OPTIONS と BASH_ENV を空文字に固定する", () => {
+    const yaml = readAction();
+    assert.match(
+      yaml,
+      /^\s+env\s*:\s*\n(?:\s+(?:NODE_OPTIONS|BASH_ENV)\s*:\s*""\s*\n){2}/m,
+      "verify ステップに NODE_OPTIONS: \"\" と BASH_ENV: \"\" の env 指定が無い",
+    );
+    assert.match(yaml, /^\s+NODE_OPTIONS\s*:\s*""\s*$/m);
+    assert.match(yaml, /^\s+BASH_ENV\s*:\s*""\s*$/m);
   });
 
   it("出力 reason を、照合を流すステップの出力から返す", () => {

@@ -185,12 +185,15 @@ traps matching `aislop 0.22.2`:
 4. Write `scripts/aislop-check-pin.json` with the canonical ref and the
    SHA-256 of the three canonical files at that ref. The ref must be an
    `aislop-check-v<N>` tag with N of 6 or more. All three keys are
-   required; the copy itself reads only the last two, and the verify step
-   (step 6) checks all three:
+   required: from `aislop-check-v9` onward, the copy verifies its own
+   raw-byte SHA-256 against `files["bootstrap.mjs"]` at startup before
+   touching the cache or network (defense-in-depth against accidental
+   local edits or stale copies), and the verify step (step 6) checks all
+   three against the canonical tag:
 
    ```json
    {
-     "ref": "aislop-check-v8",
+     "ref": "aislop-check-v9",
      "files": {
        "bootstrap.mjs": "<sha256>",
        "check-aislop.mjs": "<sha256>",
@@ -198,6 +201,29 @@ traps matching `aislop 0.22.2`:
      }
    }
    ```
+
+   Generate the pin JSON cross-platform with Node.js (from a checkout of
+   `j5ik2o/ci` at the target tag):
+
+   ```sh
+   node -e '
+   const fs = require("node:fs");
+   const crypto = require("node:crypto");
+   const ref = process.argv[1];
+   const names = ["bootstrap.mjs", "check-aislop.mjs", "check-aislop.test.mjs"];
+   const files = Object.fromEntries(
+     names.map((n) => [n, crypto.createHash("sha256").update(fs.readFileSync(`aislop/${n}`)).digest("hex")])
+   );
+   console.log(JSON.stringify({ ref, files }, null, 2));
+   ' aislop-check-v9
+   ```
+
+   Always update `scripts/aislop-check-bootstrap.mjs` and
+   `scripts/aislop-check-pin.json` together; updating only one fails
+   self-hash verification. Note that SHA-256 is computed over raw bytes,
+   so Windows checkouts with `core.autocrlf=true` that convert LF to CRLF
+   will fail the check unless `scripts/aislop-check-bootstrap.mjs` keeps
+   LF line endings.
 
 5. Add npm scripts and wire them into the repository's CI chain:
 
@@ -216,7 +242,7 @@ traps matching `aislop 0.22.2`:
          - uses: actions/setup-node@v4
            with:
              node-version: 22
-         - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8
+         - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v9
          - run: npm ci
    ```
 
@@ -260,9 +286,12 @@ sits inside the scan's scope and its files will fail the check.
 
 ## Verifying the caller's copy (issue #52)
 
-The copy checks the two files it fetches, but nothing inside the copy can
-check the copy itself: whoever edits the copy can also edit that check.
-So the check runs outside the copy, in
+From `aislop-check-v9`, the copy checks its own raw-byte SHA-256 against
+`pin.files["bootstrap.mjs"]` at startup (fail-closed, before cache or
+network access) as defense-in-depth against accidental local edits or
+stale copies. However, nothing inside the copy can defend against
+intentional tampering: whoever edits the copy can also edit that check.
+So the primary gate runs outside the copy, in
 `actions/aislop-bootstrap-verify`, and compares against the canonical
 files of this repository rather than against the caller's pin. A pin
 can be changed in the same pull request as the copy; the canonical files
@@ -279,10 +308,11 @@ The check runs these steps in order and stops at the first failure:
    `check-aislop.mjs`, and `check-aislop.test.mjs`, each a 64-digit
    lowercase hex SHA-256.
 5. The three canonical files are fetched from
-   `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<name>`.
-   The `refs/tags/` form resolves only tags; a bare name would also
-   resolve a branch of the same name. Each fetch has a 60 s timeout. There
-   is no retry and no cache.
+   `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<name>`
+   with `redirect: "error"`. The `refs/tags/` form resolves only tags; a
+   bare name would also resolve a branch of the same name. Each fetch has
+   a 60 s timeout, rejects empty 0-byte bodies, and uses no retry and no
+   cache.
 6. The copy's SHA-256 equals the canonical `bootstrap.mjs`.
 7. Each of the three pin values equals the SHA-256 of its canonical file.
 
@@ -296,8 +326,8 @@ the output `reason`:
 | `ok` | Every step passed. |
 | `missing-file` | The copy or the pin is absent, is a symbolic link, or is not a regular file (for example a directory). |
 | `bad-pin` | The pin has a BOM, is not valid JSON, or is not an object; `ref` is absent, not a string, not of the tag form, contains whitespace, or is below v6; `files` is not an object, has a missing or unknown key, or has a value that is not 64 lowercase hex digits (uppercase hex gets a message asking for lowercase). |
-| `fetch-failed` | A fetch returned any status other than 200 (other 2xx included), threw a network error, failed while reading the body, or took more than 60 s. An unexpected error, such as a file that cannot be read, is also reported as `fetch-failed`. |
-| `copy-mismatch` | The copy differs from the canonical `bootstrap.mjs`. The message shows both hashes. An empty fetched body ends here too. |
+| `fetch-failed` | A fetch returned any status other than 200 (other 2xx included), returned an empty 0-byte body, attempted a redirect, threw a network error, failed while reading the body, or took more than 60 s. An unexpected error, such as a file that cannot be read, is also reported as `fetch-failed`. |
+| `copy-mismatch` | The copy differs from the canonical `bootstrap.mjs`. The message shows both hashes. |
 | `pin-mismatch` | A pin value differs from its canonical file. The message names the key and shows both hashes. |
 
 A `fetch-failed` caused by an outage or rate limit of
@@ -306,19 +336,23 @@ the step.
 
 The `uses:` tag and `pin.ref` move separately. The action compares
 against the canonical files of `pin.ref`, not of its own tag, so a
-caller on v6 or v7 can use `@aislop-check-v8` without changing its copy
-or pin.
+caller on v6, v7, or v8 can use `@aislop-check-v9` without changing its
+copy or pin. When a caller updates `pin.ref`, it must update
+`scripts/aislop-check-bootstrap.mjs` and `scripts/aislop-check-pin.json`
+together.
 
-The check does not run locally: `npm run check:aislop` behaves as before.
-A check inside the caller's repository could be removed in the same pull
-request as the copy, so the gate is in CI. To get the same result by
-hand, clone this repository and run
-`node aislop/verify-bootstrap.mjs <caller root>`.
+Local `npm run check:aislop` (on v9+) verifies the copy's SHA-256 against
+the local pin as defense-in-depth, but the canonical check against
+`j5ik2o/ci` runs in CI. To run the canonical check by hand, clone this
+repository and run `node aislop/verify-bootstrap.mjs <caller root>`.
 
 ### Limits
 
 The check makes tampering easier to see. It does not make it impossible.
 
+- The action's `verify` step sets `NODE_OPTIONS: ""` and `BASH_ENV: ""`
+  in step `env:` so workflow- or job-level environment variables cannot
+  inject preload hooks into the verification step.
 - It proves only that the copy and pin at the workspace root equal the
   canonical files of `pin.ref` at the moment the step runs. Code that runs
   after it is out of scope: a dependency's install script run by `npm ci`
@@ -407,15 +441,22 @@ file's SHA-256 differs from v7. A caller that moves `pin.ref` to v8 must
 re-copy `bootstrap.mjs` from v8; callers that stay on v6 or v7 change
 nothing.
 
-`aislop-check-v9` adds the optional `coverage` and `scope` checks to
-`check-aislop.mjs` without changing `bootstrap.mjs`, `verify-bootstrap.mjs`,
-`actions/aislop-bootstrap-verify`, or the 3-key pin contract. Roll out by
-piloting on repositories where `coverage` (e.g. Kotlin) and `scope` actually
-trigger RED -> GREEN, then updating caller pins; revert only the affected
-caller's pin PR to `aislop-check-v8` if an unexpected false positive occurs
-(never move or delete tags). Remember to declare `coverage` / `scope` in each
-caller's `scripts/aislop-accepted.json` during rollout, as undeclared callers
-do not activate the new guards.
+`aislop-check-v9` adds startup self-hash verification (`verifySelfHash`)
+and `redirect: "error"` to `bootstrap.mjs`, rejects empty HTTP 200 bodies
+and redirects in `verify-bootstrap.mjs`, and clears `NODE_OPTIONS` and
+`BASH_ENV` in `actions/aislop-bootstrap-verify`. Existing tags (`v1`–`v8`)
+are unchanged; callers on v6–v8 can stay on their current pin or upgrade
+`scripts/aislop-check-bootstrap.mjs` and `scripts/aislop-check-pin.json`
+together to `aislop-check-v9`.
+
+`aislop-check-v9` also adds optional `coverage` and `scope` checks to
+`check-aislop.mjs`. The three-key pin format stays the same. Pilot the
+checks in repositories where `coverage` (for example, Kotlin) and `scope`
+can each demonstrate a failure followed by a pass. Then update caller
+pins and declare the applicable fields in each caller's
+`scripts/aislop-accepted.json` to enable the checks. If a caller gets an
+unexpected false positive, revert that caller's pin PR to
+`aislop-check-v8`. Never move or delete tags.
 
 ## Running the tests in this repository
 

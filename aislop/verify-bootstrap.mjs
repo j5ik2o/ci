@@ -33,6 +33,7 @@ function canonicalFetcher(fetchImpl) {
     try {
       response = await fetchImpl(url, {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        redirect: "error",
       });
     } catch (error) {
       throw new VerifyError(
@@ -61,7 +62,11 @@ function canonicalFetcher(fetchImpl) {
         `取得に失敗 ${url}: ${describe(error)}`,
       );
     }
-    return Buffer.from(body);
+    const buffer = Buffer.from(body);
+    if (buffer.length === 0) {
+      throw new VerifyError("fetch-failed", `取得に失敗 ${url}: 応答の本文が空`);
+    }
+    return buffer;
   };
 }
 

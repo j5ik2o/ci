@@ -70,8 +70,9 @@ The checker always prints a one-line `coverage:` summary (`supportedFiles`,
 `unsupportedFiles`, `dominantUnsupported`, and `languages` when present) on
 every run. In addition, callers can declare optional `coverage` and `scope`
 objects in `scripts/aislop-accepted.json`. When undeclared, existing behavior
-(including issue #49 unscored-language allowance) is preserved verbatim. Once
-declared, invalid schemas or unverifiable states fail closed (exit 1).
+(including issue #49 unscored-language allowance) is preserved verbatim.
+Invalid configurations and missing data required by the checks fail with
+exit 1. See the language-reporting limit below.
 
 ```json
 {
@@ -106,9 +107,13 @@ declared, invalid schemas or unverifiable states fail closed (exit 1).
   `supported === 0` or `unsupported > 0` for a required language, or (when
   `languages` is absent, as in aislop 0.20.1 / 0.22.2) when
   `unsupportedFiles / (supportedFiles + unsupportedFiles)` exceeds
-  `maxUnsupportedRatio` (default `0` when `requiredLanguages` is set).
+  `maxUnsupportedRatio` (default `0` in this fallback). Without language
+  counts, a pass does not establish that a required language is present or
+  was analyzed. For example, a report with only other languages and
+  `unsupportedFiles: 0` can pass.
 - `maxUnsupportedRatio`: finite number in `[0, 1]`. Fails when
-  `unsupportedFiles` is missing or the ratio exceeds the limit.
+  `unsupportedFiles` is missing or the overall ratio exceeds the limit,
+  including when the report contains language counts.
 - `allowedDominantUnsupported`: fails when `dominantUnsupported` is non-null
   and not in the list (case-insensitive).
 - **Specification limit (aislop 0.22.2)**: `aislop` counts every extension in
@@ -131,10 +136,11 @@ traps matching `aislop 0.22.2`:
 
 - `aislopVersionMismatch`: fails if `scope.aislopVersion` differs from
   `report.cliVersion`.
-- `aislopignore` (always on under `scope`): `.aislopignore` anywhere in the
-  repository is forbidden by default, independent of
-  `forbidSuppressingConfigs`. Permit it only with a non-empty `reason` in
-  `scope.allowExcludedFiles`.
+- `aislopignore` (always on under `scope`): flags any `.aislopignore`
+  listed by the Git command above, independent of `scope.paths` and
+  `forbidSuppressingConfigs`. Permit a listed file with a non-empty
+  `reason` in `scope.allowExcludedFiles`. Git omits ignored untracked
+  files, so an ignored root `.aislopignore` can still affect an aislop scan.
 - `suppressingConfig` (opt-in, `forbidSuppressingConfigs` defaults to `false`):
   when set to `true`, flags repository-wide configs that can suppress oxlint
   (`eslint.config.*`, `.eslintrc*`, `*.d.ts`, `deno.json(c)`, `bunfig.toml`,

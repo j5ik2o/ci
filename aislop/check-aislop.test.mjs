@@ -1656,6 +1656,23 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
       assert.equal(checkCoverage(kotlinReport, { allowedDominantUnsupported: ["Kotlin"] }), null);
     });
 
+    it("言語別内訳があっても明示した全体の未解析比率上限を検査する", () => {
+      const report = okReportBase({
+        coverage: {
+          supportedFiles: 60,
+          unsupportedFiles: 40,
+          languages: {
+            TypeScript: { supported: 60, unsupported: 0 },
+            Kotlin: { supported: 0, unsupported: 40 },
+          },
+        },
+      });
+      const required = { requiredLanguages: ["TypeScript"] };
+      assert.match(checkCoverage(report, { ...required, maxUnsupportedRatio: 0.25 }) ?? "", /ratio=0\.4000/);
+      assert.equal(checkCoverage(report, { ...required, maxUnsupportedRatio: 0.4 }), null);
+      assert.equal(checkCoverage(report, required), null);
+    });
+
     it("6. requiredLanguages 宣言時に coverage.unsupportedFiles が欠落・非数値なら fail-closed で失敗する", () => {
       const missing = okReportBase({ coverage: { supportedFiles: 10 } });
       const nonNum = okReportBase({ coverage: { supportedFiles: 10, unsupportedFiles: "0" } });
@@ -1718,6 +1735,43 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
   });
 
   describe("B. #54 黙って外されるファイル・抑止設定（H1・H2・M2・M3・M5）", () => {
+    it("scope.paths は連続する区切りがあっても同じ相対ディレクトリを検査する", () => {
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts//lib"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/lib/a.min.mjs", "scripts/lib-other/b.min.mjs"]),
+      );
+      assert.match(failures.join("\n"), /generatedArtifactName: scripts\/lib\/a\.min\.mjs/);
+      assert.doesNotMatch(failures.join("\n"), /lib-other/);
+    });
+
+    it("Gitで削除を確認できた設定だけを抑止設定の検査から外す", () => {
+      const missing = Object.assign(new Error("missing fixture"), { code: "ENOENT" });
+      const unreadable = Object.assign(new Error("unreadable fixture"), { code: "EACCES" });
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], forbidSuppressingConfigs: true },
+        okReportBase(),
+        mockScopeDeps(
+          [".aislopignore", "eslint.config.mjs", "deno.json", "sub/.aislopignore", "astro.config.mjs"],
+          {
+            deleted: [".aislopignore", "eslint.config.mjs", "deno.json"],
+            lstatMap: {
+              ".aislopignore": missing,
+              "eslint.config.mjs": missing,
+              "deno.json": unreadable,
+              "sub/.aislopignore": missing,
+            },
+          },
+        ),
+      );
+      assert.doesNotMatch(failures.join("\n"), /aislopignore: \.aislopignore|suppressingConfig: eslint\.config\.mjs/);
+      assert.match(failures.join("\n"), /aislopignore: sub\/\.aislopignore/);
+      assert.match(failures.join("\n"), /suppressingConfig: deno\.json/);
+      assert.match(failures.join("\n"), /suppressingConfig: astro\.config\.mjs/);
+    });
+
     it("9. 先頭 512 バイト以内の生成物印 7 パターンと M2 ディレクトリ経路 3 パターンを generatedMarker で検出する", () => {
       assert.equal(typeof checker.checkScopeIntegrity, "function");
       const headerSamples = [
@@ -2124,7 +2178,7 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
         }),
         probeTool: () => true,
         acceptedLabel: "scripts/aislop-accepted.json",
-        logSuccess: () => {},
+        logSuccess: assert.fail,
         logFailure: (m) => covFail.push(m),
       });
       assert.equal(covCode, 1);
@@ -2138,7 +2192,7 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
         runScan: () => ({ stdout: JSON.stringify(okReportBase()), stderr: "", status: 0 }),
         probeTool: () => true,
         acceptedLabel: "scripts/aislop-accepted.json",
-        logSuccess: () => {},
+        logSuccess: assert.fail,
         logFailure: (m) => scopeFail.push(m),
         root: "/repo",
         scopeDeps: mockScopeDeps(["scripts/a.min.mjs"]),

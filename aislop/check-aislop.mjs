@@ -559,6 +559,8 @@ export function checkCoverage(report, coverageConfig) {
       ? report.coverage.dominantUnsupported
       : null;
 
+  const languages = report?.coverage?.languages;
+  const hasLanguageBreakdown = isPlainObject(languages);
   if (coverageConfig.requiredLanguages !== undefined) {
     if (!hasValidUnsupported) {
       return `requiredLanguages (${coverageConfig.requiredLanguages.join(", ")}) が宣言されていますが、coverage.unsupportedFiles を確認できません（確認不能のため失敗にします）`;
@@ -569,9 +571,9 @@ export function checkCoverage(report, coverageConfig) {
     if (dominant !== null && requiredLower.has(dominant.toLowerCase())) {
       return `要求言語 ${requiredLower.get(dominant.toLowerCase())} が未解析です（supportedFiles=${count}、unsupportedFiles=${rawUnsupported}、dominantUnsupported=${dominant}）`;
     }
-    if (isPlainObject(report?.coverage?.languages)) {
+    if (hasLanguageBreakdown) {
       const langEntries = new Map(
-        Object.entries(report.coverage.languages).map(([k, v]) => [
+        Object.entries(languages).map(([k, v]) => [
           k.toLowerCase(),
           { name: k, counts: v },
         ]),
@@ -590,22 +592,24 @@ export function checkCoverage(report, coverageConfig) {
           return `要求言語 ${original} の解析が不足しています（supported=${langSupported ?? "不明"}、unsupported=${langUnsupported ?? "不明"}）`;
         }
       }
-    } else {
-      const limit = coverageConfig.maxUnsupportedRatio ?? 0;
-      const total = count + rawUnsupported;
-      const ratio = total > 0 ? rawUnsupported / total : 0;
-      if (ratio > limit) {
-        return `要求言語 (${coverageConfig.requiredLanguages.join(", ")}) 宣言下で未解析ファイル比率が上限を超えています（supportedFiles=${count}、unsupportedFiles=${rawUnsupported}、ratio=${ratio.toFixed(4)} > maxUnsupportedRatio=${limit}）`;
-      }
     }
-  } else if (coverageConfig.maxUnsupportedRatio !== undefined) {
+  }
+
+  const ratioLimit =
+    coverageConfig.maxUnsupportedRatio ??
+    (coverageConfig.requiredLanguages !== undefined && !hasLanguageBreakdown ? 0 : undefined);
+  if (ratioLimit !== undefined) {
     if (!hasValidUnsupported) {
       return "maxUnsupportedRatio が宣言されていますが、coverage.unsupportedFiles を確認できません（確認不能のため失敗にします）";
     }
     const total = count + rawUnsupported;
     const ratio = total > 0 ? rawUnsupported / total : 0;
-    if (ratio > coverageConfig.maxUnsupportedRatio) {
-      return `未解析ファイル比率が上限を超えています（supportedFiles=${count}、unsupportedFiles=${rawUnsupported}、ratio=${ratio.toFixed(4)} > maxUnsupportedRatio=${coverageConfig.maxUnsupportedRatio}）`;
+    if (ratio > ratioLimit) {
+      const requiredContext =
+        coverageConfig.requiredLanguages !== undefined && !hasLanguageBreakdown
+          ? `要求言語 (${coverageConfig.requiredLanguages.join(", ")}) 宣言下で`
+          : "";
+      return `${requiredContext}未解析ファイル比率が上限を超えています（supportedFiles=${count}、unsupportedFiles=${rawUnsupported}、ratio=${ratio.toFixed(4)} > maxUnsupportedRatio=${ratioLimit}）`;
     }
   }
 
@@ -711,7 +715,9 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
   );
   const normalizedScopePaths =
     scopeConfig.paths !== undefined
-      ? scopeConfig.paths.map(normalizeRelPath)
+      ? scopeConfig.paths.map((prefix) =>
+          normalizeRelPath(prefix.replace(/\/{2,}/g, "/")),
+        )
       : null;
   const allowedDirsSet =
     scopeConfig.allowedDirs !== undefined
@@ -757,18 +763,27 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
 
   for (const relPath of allFiles) {
     // H2: .aislopignore は forbidSuppressingConfigs から独立し、scope 宣言時は常時検出
-    if (AISLOPIGNORE_PATTERN.test(relPath) && !allowExcludedMap.has(relPath)) {
+    const isAislopIgnore =
+      AISLOPIGNORE_PATTERN.test(relPath) && !allowExcludedMap.has(relPath);
+    // M5: その他の抑止設定ファイルは forbidSuppressingConfigs: true 時のみ検出
+    const isSuppressingConfig =
+      forbidSuppressingConfigs &&
+      SUPPRESSING_CONFIG_PATTERNS.some((re) => re.test(relPath)) &&
+      !allowSuppressingSet.has(relPath) &&
+      !allowExcludedMap.has(relPath);
+    if (isAislopIgnore || isSuppressingConfig) {
+      try {
+        lstat(path.join(root, relPath));
+      } catch (error) {
+        if (error.code === "ENOENT" && loadDeletedSet().has(relPath)) continue;
+      }
+    }
+    if (isAislopIgnore) {
       failures.push(
         `aislopignore: ${relPath}（.aislopignore による除外は scope 宣言時は既定禁止です。理由付きで allowExcludedFiles に登録しない限り通しません）`,
       );
     }
-    // M5: その他の抑止設定ファイルは forbidSuppressingConfigs: true 時のみ検出
-    if (
-      forbidSuppressingConfigs &&
-      SUPPRESSING_CONFIG_PATTERNS.some((re) => re.test(relPath)) &&
-      !allowSuppressingSet.has(relPath) &&
-      !allowExcludedMap.has(relPath)
-    ) {
+    if (isSuppressingConfig) {
       failures.push(
         `suppressingConfig: ${relPath}（リポジトリ全体の抑止設定ファイルが検出されました）`,
       );

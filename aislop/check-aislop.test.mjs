@@ -1738,6 +1738,39 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
   });
 
   describe("B. #54 黙って外されるファイル・抑止設定（H1・H2・M2・M3・M5）", () => {
+    it("許可リストに含まれても組み込み除外ディレクトリと対象外拡張子を検出する", () => {
+      const files = ["scripts/fixtures/value.mjs", "scripts/value.mts"];
+      const scope = {
+        allowedDirs: ["scripts", "scripts/fixtures"],
+        allowedExtensions: [".mjs", ".mts"],
+      };
+      const check = (config) =>
+        checker.checkScopeIntegrity("/repo", config, okReportBase(), mockScopeDeps(files));
+      const failures = check(scope).join("\n");
+      assert.match(failures, /excludedDirectory: scripts\/fixtures\/value\.mjs/);
+      assert.match(failures, /disallowedExtension: scripts\/value\.mts/);
+      assert.deepEqual(check({
+        ...scope,
+        allowExcludedFiles: files.map((path) => ({ path, reason: "fixed fixture exception" })),
+      }), []);
+    });
+
+    it("JVM ソースルートの組み込み除外はルートまでを検査する", () => {
+      const inside = "module/src/main/java/com/example/Value.java";
+      const outside = "module/example/Value.java";
+      const beforeRoot = "fixtures/src/main/java/com/example/Value.java";
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        {},
+        okReportBase(),
+        mockScopeDeps([inside, outside, beforeRoot]),
+      );
+      assert.deepEqual(
+        failures.map((failure) => failure.split("（")[0]),
+        [`excludedDirectory: ${outside}`, `excludedDirectory: ${beforeRoot}`],
+      );
+    });
+
     it("Git一覧にないルート .aislopignore も理由付き例外がなければ検出する", () => {
       const rootIgnore = ".aislopignore";
       const scope = { paths: ["scripts"] };

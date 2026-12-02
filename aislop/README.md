@@ -154,14 +154,20 @@ traps matching `aislop 0.22.2`:
   ASCII symbols (`+`, `@`, `=`, etc.) are not flagged.
 - `symlink` / `lstatFailed`: rejects symlinks and non-regular files; missing
   files fail unless listed by `git ls-files -z --deleted`.
-- `excludedDirectory`: when `allowedDirs` is set, rejects files whose parent
-  directory is outside `allowedDirs`; otherwise rejects all 57 built-in
-  `EXCLUDED_SOURCE_DIRECTORIES` of aislop 0.22.2.
+- `excludedDirectory`: checks the exact parent directory against
+  `allowedDirs` when set. It also checks for the 57 built-in
+  `EXCLUDED_SOURCE_DIRECTORIES` of aislop 0.22.2. For paths under
+  `src/<source set>/{java,kotlin,scala}/`, the built-in check stops at the
+  source root. The explicit parent-directory check still uses the full path.
+  Use a matching file path and reason in `allowExcludedFiles` to permit an
+  intentional exclusion.
 - `generatedArtifactName`: matches aislop 0.22.2
   `GENERATED_ARTIFACT_FILE_PATTERNS` (`.min.(js|css|mjs|cjs)`,
   `.bundle.(js|css|mjs|cjs)`, `.pnp(.loader).[mc]?js`).
-- `disallowedExtension`: when `allowedExtensions` is set, rejects extensions
-  outside the set; otherwise flags extensionless files and `.mts` / `.cts`.
+- `disallowedExtension`: flags extensions outside `allowedExtensions` when
+  set. It also flags extensionless files, `.mts`, and `.cts`, including
+  when listed in `allowedExtensions`. Use a matching file path and reason
+  in `allowExcludedFiles` to permit an intentional exclusion.
 - `otherTestName`: matches aislop 0.22.2 `TEST_FILE_PATTERNS` (including C#
   and C/C++ test names) unless matched by `allowedTestPatterns`.
 - `generatedMarker`: flags both directory path patterns

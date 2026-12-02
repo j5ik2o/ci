@@ -215,7 +215,7 @@ export function scanFileCount(report) {
 
 /**
  * aislop 0.22.2 の `EXCLUDED_SOURCE_DIRECTORIES`（dist/cli.js:7006-7064）全 57 項目の厳密な写し。
- * `scope.allowedDirs` が未指定のとき、黙って除外されるディレクトリを検出するために使う。
+ * 明示の許可リストに関係なく、黙って除外されるディレクトリを検出する。
  */
 export const EXCLUDED_SOURCE_DIRECTORIES = [
   "node_modules",
@@ -279,6 +279,7 @@ export const EXCLUDED_SOURCE_DIRECTORIES = [
 const EXCLUDED_SOURCE_DIRECTORY_SET = new Set(
   EXCLUDED_SOURCE_DIRECTORIES.map((dir) => dir.toLowerCase()),
 );
+const JVM_SOURCE_ROOT_PATTERN = /(?:^|\/)src\/[^/]+\/(?:java|kotlin|scala)\//;
 
 /** aislop 0.22.2 の `GENERATED_ARTIFACT_FILE_PATTERNS`（dist/cli.js:6785-6789）の写し。 */
 export const GENERATED_ARTIFACT_FILE_PATTERNS = [
@@ -835,25 +836,25 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
       continue;
     }
 
-    // H1: allowedDirs 指定時は許可集合外、未指定時は aislop 0.22.2 全 57 項目
     const rawDir = path.posix.dirname(relPath);
     const dir = rawDir === "." ? "" : rawDir;
-    if (allowedDirsSet !== null) {
-      if (!allowedDirsSet.has(dir)) {
-        failures.push(
-          `excludedDirectory: ${relPath}（親ディレクトリ "${dir || "."}" は allowedDirs に含まれません）`,
-        );
-      }
-    } else if (dir !== "") {
-      const segments = dir.split("/");
-      const matchedDir = segments.find((seg) =>
-        EXCLUDED_SOURCE_DIRECTORY_SET.has(seg.toLowerCase()),
+    if (allowedDirsSet !== null && !allowedDirsSet.has(dir)) {
+      failures.push(
+        `excludedDirectory: ${relPath}（親ディレクトリ "${dir || "."}" は allowedDirs に含まれません）`,
       );
-      if (matchedDir !== undefined) {
-        failures.push(
-          `excludedDirectory: ${relPath}（aislop の組込み除外ディレクトリ "${matchedDir}" を含みます）`,
-        );
-      }
+    }
+    const normalizedPath = relPath.toLowerCase();
+    const jvmRoot = JVM_SOURCE_ROOT_PATTERN.exec(normalizedPath);
+    const builtInDir = jvmRoot
+      ? normalizedPath.slice(0, jvmRoot.index + jvmRoot[0].length)
+      : dir.toLowerCase();
+    const matchedDir = builtInDir.split("/").find((segment) =>
+      EXCLUDED_SOURCE_DIRECTORY_SET.has(segment),
+    );
+    if (matchedDir !== undefined) {
+      failures.push(
+        `excludedDirectory: ${relPath}（aislop の組込み除外ディレクトリ "${matchedDir}" を含みます）`,
+      );
     }
 
     // M2: generatedArtifactName（.min.* / .bundle.* / .pnp(.loader).[mc]?js）
@@ -865,13 +866,12 @@ export function checkScopeIntegrity(root, scopeConfig, report, deps = {}) {
 
     // disallowedExtension
     const ext = path.posix.extname(relPath).toLowerCase();
-    if (allowedExtensionsSet !== null) {
-      if (!allowedExtensionsSet.has(ext)) {
-        failures.push(
-          `disallowedExtension: ${relPath}（拡張子 "${ext}" は allowedExtensions に含まれません）`,
-        );
-      }
-    } else if (DISALLOWED_DEFAULT_EXTENSIONS.has(ext)) {
+    if (allowedExtensionsSet !== null && !allowedExtensionsSet.has(ext)) {
+      failures.push(
+        `disallowedExtension: ${relPath}（拡張子 "${ext}" は allowedExtensions に含まれません）`,
+      );
+    }
+    if (DISALLOWED_DEFAULT_EXTENSIONS.has(ext)) {
       failures.push(
         `disallowedExtension: ${relPath}（拡張子 "${ext || "(なし)"}" は aislop の対象外トラップです）`,
       );

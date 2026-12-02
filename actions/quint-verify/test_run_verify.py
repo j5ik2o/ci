@@ -150,6 +150,74 @@ class TestQuintVerifySelection(unittest.TestCase):
         )
         self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
 
+    def test_quint_verify_workflow_yml_change_falls_back_to_all_entries(self) -> None:
+        workflows_dir = self.repo / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        (workflows_dir / "quint-verify.yml").write_text(
+            "name: Quint Verify\n", encoding="utf-8"
+        )
+        _git_commit_all(self.repo, "add quint-verify workflow")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=self.base_sha,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["a.qnt", "other.qnt"])
+
+    def test_quint_verify_workflow_yaml_change_falls_back_from_subdir_working_dir(
+        self,
+    ) -> None:
+        specs_dir = self.repo / "specs"
+        specs_dir.mkdir()
+        (specs_dir / "sub.qnt").write_text("module sub {}\n", encoding="utf-8")
+        sub_manifest = specs_dir / "quint-verify.json"
+        sub_manifest.write_text(
+            json.dumps(
+                {
+                    "specs": [
+                        {"spec": "sub.qnt", "invariant": "invSub", "max_steps": 3}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        base = _git_commit_all(self.repo, "add subdir specs")
+
+        workflows_dir = self.repo / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        (workflows_dir / "quint-verify-pr.yaml").write_text(
+            "name: Quint Verify PR\n", encoding="utf-8"
+        )
+        _git_commit_all(self.repo, "add quint-verify yaml workflow")
+
+        entries = run_verify.load_manifest(sub_manifest)
+        result = run_verify.select_entries(
+            entries=entries,
+            mode="pr",
+            working_dir=specs_dir,
+            manifest_path=sub_manifest,
+            base_ref=base,
+        )
+        self.assertEqual([e.spec for e in result.entries], ["sub.qnt"])
+
+    def test_unrelated_workflow_change_skips_with_zero_entries(self) -> None:
+        workflows_dir = self.repo / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        (workflows_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+        _git_commit_all(self.repo, "add unrelated workflow")
+
+        result = run_verify.select_entries(
+            entries=self.entries,
+            mode="pr",
+            working_dir=self.repo,
+            manifest_path=self.manifest,
+            base_ref=self.base_sha,
+        )
+        self.assertEqual(result.entries, ())
+
     def test_unresolvable_base_ref_falls_back_to_all_entries(self) -> None:
         result = run_verify.select_entries(
             entries=self.entries,

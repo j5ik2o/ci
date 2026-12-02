@@ -309,7 +309,8 @@ strategy matrix so each shard runs in its own VM) for scheduled `mode: full` run
 
 In `pr` mode, the runner computes the reverse transitive closure of `import` and
 `export ... from "..."` dependencies from `git diff --name-only <base-ref>...HEAD`
-and runs only affected manifest entries. If the manifest itself changed,
+and runs only affected manifest entries. If the manifest itself changed, a
+`.github/workflows/*quint-verify*.yml` or `.yaml` workflow file changed,
 `base-ref` cannot be resolved, or any `.qnt` import cannot be reliably parsed or
 resolved, it falls back to running all entries. If no manifest entries are
 affected, it exits `0`.

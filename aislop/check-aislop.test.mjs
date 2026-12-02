@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as checker from "./check-aislop.mjs";
 import {
   AISLOP_ENV,
   SCAN_TIMEOUT_MS,
@@ -615,6 +616,17 @@ describe("受け入れ一覧の形", () => {
           "rule",
         ]);
       }
+    }
+  });
+
+  it("任意の coverage・scope 欄があればスキーマを満たす", () => {
+    assert.equal(typeof checker.validateCoverageConfig, "function");
+    assert.equal(typeof checker.validateScopeConfig, "function");
+    if (list.coverage !== undefined) {
+      assert.deepEqual(checker.validateCoverageConfig(list.coverage), []);
+    }
+    if (list.scope !== undefined) {
+      assert.deepEqual(checker.validateScopeConfig(list.scope), []);
     }
   });
 });
@@ -1436,6 +1448,882 @@ describe("aislop 0.22.2 の失敗の記録（issue #47）", () => {
         const failures = checkReport(listFor(report), report, probeLikeCreateProbeTool);
         assert.match(failures.join("\n"), /lint: skipped になりました。欠けた道具 golangci-lint の未導入を、検査側で確かめられませんでした/);
       });
+    });
+  });
+});
+
+describe("言語別カバレッジと scope 整合性の検査（issue #59・#28・#54）", () => {
+  const EXPECTED_EXCLUDED_SOURCE_DIRECTORIES = [
+    "node_modules",
+    "dist",
+    "build",
+    ".git",
+    ".agents",
+    ".pnpm-store",
+    ".yarn",
+    "bower",
+    "bower_components",
+    "jspm_packages",
+    "schemaspy",
+    "generated",
+    "__generated__",
+    "auto-generated",
+    "vendor",
+    "vendors",
+    "_vendor",
+    "vendored",
+    "third_party",
+    "third-party",
+    "3rdparty",
+    "examples",
+    "example",
+    "demos",
+    "demo",
+    "bench",
+    "benches",
+    "benchmarks",
+    "fixtures",
+    "fixture",
+    "stories",
+    "story",
+    "storybook",
+    "__stories__",
+    "samples",
+    "sample",
+    "tutorials",
+    "tutorial",
+    "code_samples",
+    "code-samples",
+    "notebooks",
+    "tests",
+    "test",
+    "testdata",
+    "e2e",
+    "__tests__",
+    "__test__",
+    "spec",
+    "__mocks__",
+    "test_data",
+    ".next",
+    ".nuxt",
+    ".wasp",
+    "coverage",
+    ".turbo",
+    "test-outputs",
+    ".bundle",
+  ];
+
+  const okReportBase = (overrides = {}) => ({
+    schemaVersion: "1",
+    cliVersion: "0.22.2",
+    score: 95,
+    scoreable: true,
+    engines: {
+      format: { issues: 0, skipped: false },
+      lint: { issues: 0, skipped: false },
+      "code-quality": { issues: 0, skipped: false },
+      "ai-slop": { issues: 0, skipped: false },
+      security: { issues: 0, skipped: false },
+    },
+    diagnostics: [],
+    coverage: {
+      supportedFiles: 10,
+      unsupportedFiles: 0,
+      dominantUnsupported: null,
+      scoreable: true,
+    },
+    ...overrides,
+  });
+
+  const baseList = (overrides = {}) => ({
+    engines: ["format", "lint", "code-quality", "ai-slop", "security"],
+    missingToolsAllowed: {},
+    accepted: [],
+    ...overrides,
+  });
+
+  const mockScopeDeps = (files, { headers = {}, deleted = [], lstatMap = {}, gitStatus = 0 } = {}) => ({
+    runGit: (args) => {
+      if (args.includes("--deleted")) {
+        return { status: 0, stdout: deleted.length > 0 ? `${deleted.join("\0")}\0` : "", stderr: "" };
+      }
+      if (gitStatus !== 0) {
+        return { status: gitStatus, stdout: "", stderr: "fatal: not a git repository" };
+      }
+      return { status: 0, stdout: files.length > 0 ? `${files.join("\0")}\0` : "", stderr: "" };
+    },
+    lstat: (absPath) => {
+      const rel = path.relative("/repo", absPath).split(path.sep).join("/");
+      if (Object.hasOwn(lstatMap, rel)) {
+        const entry = lstatMap[rel];
+        if (entry instanceof Error) throw entry;
+        return entry;
+      }
+      if (rel === ".aislopignore" && !files.includes(rel)) {
+        throw Object.assign(new Error("missing fixture"), { code: "ENOENT" });
+      }
+      return { isSymbolicLink: () => false, isFile: () => true };
+    },
+    readHeader: (absPath) => {
+      const rel = path.relative("/repo", absPath).split(path.sep).join("/");
+      return headers[rel] ?? "export const ok = 1;\n";
+    },
+  });
+
+  describe("A. #28 言語別カバレッジ・未解析言語", () => {
+    it("1. requiredLanguages に一致する dominantUnsupported があれば失敗し、言語名と件数を出す", () => {
+      const report = okReportBase({
+        coverage: { supportedFiles: 20, unsupportedFiles: 228, dominantUnsupported: "Scala", scoreable: false },
+      });
+      const problem = checkCoverage(report, { requiredLanguages: ["Scala"] });
+      assert.ok(problem !== null, "Scala 未解析が通過した");
+      assert.match(problem, /Scala/);
+      assert.match(problem, /20/);
+      assert.match(problem, /228/);
+    });
+
+    it("2. requiredLanguages: ['Kotlin'] で kotlin-unsupported の実出力形を exit 1 にする", async () => {
+      const report = {
+        schemaVersion: "1",
+        cliVersion: "0.22.2",
+        score: null,
+        label: "not scored",
+        scoreable: false,
+        coverage: { supportedFiles: 2, unsupportedFiles: 88, dominantUnsupported: "Kotlin", scoreable: false },
+        engines: {
+          format: { issues: 0, skipped: false },
+          lint: { issues: 0, skipped: false },
+          "code-quality": { issues: 0, skipped: false },
+          "ai-slop": { issues: 0, skipped: false },
+          security: { issues: 0, skipped: false },
+        },
+        diagnostics: [],
+      };
+      const failures = [];
+      const code = await runChecks({
+        readList: () => baseList({ coverage: { requiredLanguages: ["Kotlin"] } }),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(report), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: () => {},
+        logFailure: (m) => failures.push(m),
+      });
+      assert.equal(code, 1);
+      assert.match(failures.join("\n"), /Kotlin/);
+    });
+
+    it("3. dominantUnsupported が null でも unsupportedFiles > 0 なら既定 maxUnsupportedRatio=0 超過で失敗する", () => {
+      const report = okReportBase({
+        coverage: { supportedFiles: 100, unsupportedFiles: 5, dominantUnsupported: null, scoreable: true },
+      });
+      const problem = checkCoverage(report, { requiredLanguages: ["Scala"] });
+      assert.ok(problem !== null, "少数未解析が通過した");
+      assert.match(problem, /5/);
+    });
+
+    it("3b. report.coverage.languages が存在するとき、要求言語の supported===0 または unsupported>0 で失敗する", () => {
+      const report = okReportBase({
+        coverage: {
+          supportedFiles: 100,
+          unsupportedFiles: 0,
+          dominantUnsupported: null,
+          languages: { TypeScript: { supported: 100, unsupported: 0 }, Scala: { supported: 0, unsupported: 2 } },
+        },
+      });
+      const problem = checkCoverage(report, { requiredLanguages: ["Scala"] });
+      assert.ok(problem !== null);
+      assert.match(problem, /Scala/);
+    });
+
+    it("4. maxUnsupportedRatio: 0.1 で比率 0.2 は失敗し、比率 0.05 は通る", () => {
+      const failReport = okReportBase({
+        coverage: { supportedFiles: 80, unsupportedFiles: 20, dominantUnsupported: null },
+      });
+      const passReport = okReportBase({
+        coverage: { supportedFiles: 95, unsupportedFiles: 5, dominantUnsupported: null },
+      });
+      assert.ok(checkCoverage(failReport, { maxUnsupportedRatio: 0.1 }) !== null);
+      assert.equal(checkCoverage(passReport, { maxUnsupportedRatio: 0.1 }), null);
+    });
+
+    it("5. allowedDominantUnsupported: ['Kotlin'] で Scala は失敗し、Kotlin は通る", () => {
+      const scalaReport = okReportBase({
+        coverage: { supportedFiles: 10, unsupportedFiles: 50, dominantUnsupported: "Scala" },
+      });
+      const kotlinReport = okReportBase({
+        coverage: { supportedFiles: 10, unsupportedFiles: 50, dominantUnsupported: "Kotlin" },
+      });
+      assert.ok(checkCoverage(scalaReport, { allowedDominantUnsupported: ["Kotlin"] }) !== null);
+      assert.equal(checkCoverage(kotlinReport, { allowedDominantUnsupported: ["Kotlin"] }), null);
+    });
+
+    it("言語別内訳があっても明示した全体の未解析比率上限を検査する", () => {
+      const report = okReportBase({
+        coverage: {
+          supportedFiles: 60,
+          unsupportedFiles: 40,
+          languages: {
+            TypeScript: { supported: 60, unsupported: 0 },
+            Kotlin: { supported: 0, unsupported: 40 },
+          },
+        },
+      });
+      const required = { requiredLanguages: ["TypeScript"] };
+      assert.match(checkCoverage(report, { ...required, maxUnsupportedRatio: 0.25 }) ?? "", /ratio=0\.4000/);
+      assert.equal(checkCoverage(report, { ...required, maxUnsupportedRatio: 0.4 }), null);
+      assert.equal(checkCoverage(report, required), null);
+    });
+
+    it("6. requiredLanguages 宣言時に coverage.unsupportedFiles が欠落・非数値なら fail-closed で失敗する", () => {
+      const missing = okReportBase({ coverage: { supportedFiles: 10 } });
+      const nonNum = okReportBase({ coverage: { supportedFiles: 10, unsupportedFiles: "0" } });
+      assert.ok(checkCoverage(missing, { requiredLanguages: ["Scala"] }) !== null);
+      assert.ok(checkCoverage(nonNum, { requiredLanguages: ["Scala"] }) !== null);
+    });
+
+    it("7. カバレッジサマリーが正常終了時もログ出力される", async () => {
+      assert.equal(typeof checker.formatCoverageSummary, "function");
+      const successes = [];
+      const report = okReportBase({
+        coverage: { supportedFiles: 12, unsupportedFiles: 3, dominantUnsupported: "Kotlin", scoreable: true },
+      });
+      const code = await runChecks({
+        readList: () => baseList(),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(report), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: (m) => successes.push(m),
+        logFailure: () => {},
+      });
+      assert.equal(code, 0);
+      const joined = successes.join("\n");
+      assert.match(joined, /supportedFiles=12/);
+      assert.match(joined, /unsupportedFiles=3/);
+      assert.match(joined, /dominantUnsupported=Kotlin/);
+    });
+
+    it("8. #49 非退行: coverage 未宣言の kotlin-unsupported は引き続き exit 0 で通る", async () => {
+      const report = {
+        schemaVersion: "1",
+        cliVersion: "0.22.2",
+        score: null,
+        label: "not scored",
+        scoreable: false,
+        coverage: { supportedFiles: 2, unsupportedFiles: 88, dominantUnsupported: "Kotlin", scoreable: false },
+        engines: {
+          format: { issues: 0, skipped: false },
+          lint: { issues: 0, skipped: false },
+          "code-quality": { issues: 0, skipped: false },
+          "ai-slop": { issues: 0, skipped: false },
+          security: { issues: 0, skipped: false },
+        },
+        diagnostics: [],
+      };
+      const code = await runChecks({
+        readList: () => baseList(),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(report), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: () => {},
+        logFailure: () => {},
+      });
+      assert.equal(code, 0);
+    });
+  });
+
+  describe("B. #54 黙って外されるファイル・抑止設定（H1・H2・M2・M3・M5）", () => {
+    it("許可リストに含まれても組み込み除外ディレクトリと対象外拡張子を検出する", () => {
+      const files = ["scripts/fixtures/value.mjs", "scripts/value.mts"];
+      const scope = {
+        allowedDirs: ["scripts", "scripts/fixtures"],
+        allowedExtensions: [".mjs", ".mts"],
+      };
+      const check = (config) =>
+        checker.checkScopeIntegrity("/repo", config, okReportBase(), mockScopeDeps(files));
+      const failures = check(scope).join("\n");
+      assert.match(failures, /excludedDirectory: scripts\/fixtures\/value\.mjs/);
+      assert.match(failures, /disallowedExtension: scripts\/value\.mts/);
+      assert.deepEqual(check({
+        ...scope,
+        allowExcludedFiles: files.map((path) => ({ path, reason: "fixed fixture exception" })),
+      }), []);
+    });
+
+    it("JVM ソースルートの組み込み除外はルートまでを検査する", () => {
+      const inside = "module/src/main/java/com/example/Value.java";
+      const outside = "module/example/Value.java";
+      const beforeRoot = "fixtures/src/main/java/com/example/Value.java";
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        {},
+        okReportBase(),
+        mockScopeDeps([inside, outside, beforeRoot]),
+      );
+      assert.deepEqual(
+        failures.map((failure) => failure.split("（")[0]),
+        [`excludedDirectory: ${outside}`, `excludedDirectory: ${beforeRoot}`],
+      );
+    });
+
+    it("Git一覧にないルート .aislopignore も理由付き例外がなければ検出する", () => {
+      const rootIgnore = ".aislopignore";
+      const scope = { paths: ["scripts"] };
+      const report = okReportBase();
+      const files = ["scripts/ok.mjs"];
+      const unlisted = mockScopeDeps(files, {
+        lstatMap: { [rootIgnore]: { isSymbolicLink: () => true, isFile: () => false } },
+      });
+      const check = (config, deps) => checker.checkScopeIntegrity("/repo", config, report, deps);
+
+      assert.deepEqual(check(undefined, unlisted), []);
+      assert.match(check(scope, unlisted).join("\n"), /^aislopignore: \.aislopignore/);
+      assert.deepEqual(check({
+        ...scope,
+        allowExcludedFiles: [{ path: rootIgnore, reason: "fixed fixture exception" }],
+      }, unlisted), []);
+      assert.deepEqual(check(scope, mockScopeDeps(files)), []);
+      assert.match(check(scope, mockScopeDeps(files, {
+        lstatMap: {
+          [rootIgnore]: Object.assign(new Error("unreadable fixture"), { code: "EACCES" }),
+        },
+      })).join("\n"), /^lstatFailed: \.aislopignore/);
+      assert.equal(check(scope, mockScopeDeps([...files, rootIgnore])).length, 1);
+    });
+
+    it("scope.paths は連続する区切りがあっても同じ相対ディレクトリを検査する", () => {
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts//lib"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/lib/a.min.mjs", "scripts/lib-other/b.min.mjs"]),
+      );
+      assert.match(failures.join("\n"), /generatedArtifactName: scripts\/lib\/a\.min\.mjs/);
+      assert.doesNotMatch(failures.join("\n"), /lib-other/);
+    });
+
+    it("Gitで削除を確認できた設定だけを抑止設定の検査から外す", () => {
+      const missing = Object.assign(new Error("missing fixture"), { code: "ENOENT" });
+      const unreadable = Object.assign(new Error("unreadable fixture"), { code: "EACCES" });
+      const failures = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], forbidSuppressingConfigs: true },
+        okReportBase(),
+        mockScopeDeps(
+          [".aislopignore", "eslint.config.mjs", "deno.json", "sub/.aislopignore", "astro.config.mjs"],
+          {
+            deleted: [".aislopignore", "eslint.config.mjs", "deno.json"],
+            lstatMap: {
+              ".aislopignore": missing,
+              "eslint.config.mjs": missing,
+              "deno.json": unreadable,
+              "sub/.aislopignore": missing,
+            },
+          },
+        ),
+      );
+      assert.doesNotMatch(failures.join("\n"), /aislopignore: \.aislopignore|suppressingConfig: eslint\.config\.mjs/);
+      assert.match(failures.join("\n"), /aislopignore: sub\/\.aislopignore/);
+      assert.match(failures.join("\n"), /suppressingConfig: deno\.json/);
+      assert.match(failures.join("\n"), /suppressingConfig: astro\.config\.mjs/);
+    });
+
+    it("9. 先頭 512 バイト以内の生成物印 7 パターンと M2 ディレクトリ経路 3 パターンを generatedMarker で検出する", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      const headerSamples = [
+        "// generated by hand\nexport const a = 1;\n",
+        "/* @generated */\nexport const a = 1;\n",
+        "// 注意: DO NOT EDIT\nexport const a = 1;\n",
+        "// do not modify\nexport const a = 1;\n",
+        "// This file was auto-generated\nexport const a = 1;\n",
+        "// autogenerated\nexport const a = 1;\n",
+        "// automatically generated\nexport const a = 1;\n",
+      ];
+      for (const [idx, header] of headerSamples.entries()) {
+        const rel = `scripts/h${idx}.mjs`;
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps([rel], { headers: { [rel]: header } }),
+        );
+        assert.ok(failures.length > 0, `header pattern ${idx} が通過した`);
+        assert.match(failures.join("\n"), /generatedMarker/);
+      }
+      for (const dirPath of [
+        "metadata/generated/a.mjs",
+        "client-sdk/ts/generated/a.mjs",
+        "src-tauri/gen/a.mjs",
+      ]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["metadata", "client-sdk", "src-tauri"] },
+          okReportBase(),
+          mockScopeDeps([dirPath]),
+        );
+        assert.ok(failures.length > 0, `${dirPath} が通過した`);
+        assert.match(failures.join("\n"), /generatedMarker/);
+      }
+    });
+
+    it("10. 600 バイトのコメント後の印（512 バイト境界外）と通常語は通る", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      const base = mkdtempSync(path.join(tmpdir(), "aislop-scope-hdr-"));
+      try {
+        mkdirSync(path.join(base, "scripts"), { recursive: true });
+        writeFileSync(
+          path.join(base, "scripts", "late.mjs"),
+          `// ${"x".repeat(600)}\n// @generated\nexport const ok = 1;\n`,
+        );
+        writeFileSync(
+          path.join(base, "scripts", "normal.mjs"),
+          "export const generatedAt = 1;\n",
+        );
+        const failures = checker.checkScopeIntegrity(
+          base,
+          { paths: ["scripts"] },
+          okReportBase(),
+          {
+            runGit: () => ({
+              status: 0,
+              stdout: "scripts/late.mjs\0scripts/normal.mjs\0",
+              stderr: "",
+            }),
+          },
+        );
+        assert.deepEqual(failures, []);
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    });
+
+    it("11. H1: EXCLUDED_SOURCE_DIRECTORIES 全 57 項目を厳密一致で検出し、誤記 __fixtures__ を含めない", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      assert.deepEqual(checker.EXCLUDED_SOURCE_DIRECTORIES, EXPECTED_EXCLUDED_SOURCE_DIRECTORIES);
+      assert.equal(checker.EXCLUDED_SOURCE_DIRECTORIES.length, 57);
+      assert.equal(checker.EXCLUDED_SOURCE_DIRECTORIES.includes("__fixtures__"), false);
+
+      for (const dir of EXPECTED_EXCLUDED_SOURCE_DIRECTORIES) {
+        const rel = `scripts/${dir}/a.mjs`;
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps([rel]),
+        );
+        assert.ok(failures.length > 0, `excludedDirectory ${dir} が通過した`);
+        assert.match(failures.join("\n"), /excludedDirectory/);
+      }
+
+      const fixturesPass = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/__fixtures__/a.mjs"]),
+      );
+      assert.deepEqual(fixturesPass, []);
+
+      const disallowedDir = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], allowedDirs: ["scripts"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/lib/a.mjs"]),
+      );
+      assert.match(disallowedDir.join("\n"), /excludedDirectory/);
+    });
+
+    it("12. M2: generatedArtifactName（.min.*・.bundle.*・.pnp.js・.pnp.cjs・.pnp.loader.cjs）を検出する", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      for (const rel of [
+        "scripts/a.min.mjs",
+        "scripts/a.min.js",
+        "scripts/a.bundle.js",
+        "scripts/.pnp.cjs",
+        "scripts/.pnp.js",
+        "scripts/.pnp.loader.cjs",
+        "scripts/.pnp.loader.mjs",
+      ]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps([rel]),
+        );
+        assert.ok(failures.length > 0, `${rel} が通過した`);
+        assert.match(failures.join("\n"), /generatedArtifactName/);
+      }
+    });
+
+    it("13. 許可外拡張子（allowedExtensions 指定時および未指定時の .mts・.cts・拡張子なし）を検出する", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      for (const rel of ["scripts/a.mts", "scripts/a.cts", "scripts/a"]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps([rel]),
+        );
+        assert.match(failures.join("\n"), /disallowedExtension/);
+      }
+      const explicitFail = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], allowedExtensions: [".mjs", ".json"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/a.py"]),
+      );
+      assert.match(explicitFail.join("\n"), /disallowedExtension/);
+    });
+
+    it("14. symlink（リポジトリ内参照・外参照）を実 I/O で symlink として検出する", (t) => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      const base = mkdtempSync(path.join(tmpdir(), "aislop-scope-sym-"));
+      const outside = mkdtempSync(path.join(tmpdir(), "aislop-scope-out-"));
+      try {
+        mkdirSync(path.join(base, "scripts"), { recursive: true });
+        writeFileSync(path.join(base, "scripts", "real.mjs"), "export const a = 1;\n");
+        writeFileSync(path.join(outside, "ext.mjs"), "export const b = 2;\n");
+        try {
+          symlinkSync(path.join(base, "scripts", "real.mjs"), path.join(base, "scripts", "in-link.mjs"));
+          symlinkSync(path.join(outside, "ext.mjs"), path.join(base, "scripts", "out-link.mjs"));
+        } catch {
+          t.skip("シンボリックリンクを作れない環境のため");
+          return;
+        }
+        const failures = checker.checkScopeIntegrity(
+          base,
+          { paths: ["scripts"] },
+          okReportBase(),
+          {
+            runGit: () => ({
+              status: 0,
+              stdout: "scripts/in-link.mjs\0scripts/out-link.mjs\0",
+              stderr: "",
+            }),
+          },
+        );
+        assert.match(failures.join("\n"), /symlink/);
+        assert.match(failures.join("\n"), /scripts\/in-link\.mjs/);
+        assert.match(failures.join("\n"), /scripts\/out-link\.mjs/);
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it("15. lstat 失敗は --deleted に無ければ lstatFailed、--deleted にあれば通る", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      const enoent = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      const failRes = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/missing.mjs"], { lstatMap: { "scripts/missing.mjs": enoent } }),
+      );
+      assert.match(failRes.join("\n"), /lstatFailed/);
+
+      const passRes = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/missing.mjs"], {
+          lstatMap: { "scripts/missing.mjs": enoent },
+          deleted: ["scripts/missing.mjs"],
+        }),
+      );
+      assert.deepEqual(passRes, []);
+    });
+
+    it("16. M3: unsafeName は git quotepath 対象文字のみ検出し、空白・通常 ASCII 記号は誤検知しない", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      for (const bad of [
+        "scripts/日本.mjs",
+        'scripts/a"b.mjs',
+        "scripts/a\\b.mjs",
+        "scripts/a\tb.mjs",
+        "scripts/a\x7fb.mjs",
+        "scripts/a\uFFFDb.mjs",
+      ]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps([bad]),
+        );
+        assert.ok(failures.length > 0, `${JSON.stringify(bad)} が通過した`);
+        assert.match(failures.join("\n"), /unsafeName/);
+      }
+      for (const safe of [
+        "scripts/a b.mjs",
+        "scripts/+page.ts",
+        "scripts/foo@bar.ts",
+        "scripts/a=b#c~d.mjs",
+        "scripts/(group)/[id].ts",
+      ]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps([safe]),
+        );
+        assert.deepEqual(failures, [], `通常名 ${safe} が誤検知された`);
+      }
+    });
+
+    it("17. M2: otherTestName（.spec.・.Test.・.stories.・*_test.・C#・C/C++）を検出し、allowedTestPatterns 一致は通す", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      for (const rel of [
+        "scripts/a.spec.mjs",
+        "scripts/a.Test.mjs",
+        "scripts/a.stories.mjs",
+        "scripts/foo_test.rb",
+        "scripts/test_foo.py",
+        "scripts/FooTest.cs",
+        "scripts/FooTests.cs",
+        "scripts/Foo.Tests.cs",
+        "scripts/FooTests/Bar.cs",
+        "scripts/foo_test.cpp",
+        "scripts/foo_tests.cc",
+        "scripts/test_foo.c",
+      ]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"], allowedTestPatterns: ["\\.test\\.mjs$"] },
+          okReportBase(),
+          mockScopeDeps([rel]),
+        );
+        assert.ok(failures.length > 0, `${rel} が通過した`);
+        assert.match(failures.join("\n"), /otherTestName/);
+      }
+      const allowedPass = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], allowedTestPatterns: ["\\.test\\.mjs$"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/a.test.mjs"]),
+      );
+      assert.deepEqual(allowedPass, []);
+    });
+
+    it("18. H2・M5: .aislopignore は scope 宣言時に常時検出し、forbidSuppressingConfigs は既定 false（明示 opt-in）", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      // H2: .aislopignore は forbidSuppressingConfigs 未指定（既定 false）でも必ず失敗する
+      for (const ignoreFile of [".aislopignore", "sub/.aislopignore"]) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"] },
+          okReportBase(),
+          mockScopeDeps(["scripts/a.mjs", ignoreFile]),
+        );
+        assert.ok(failures.length > 0, `${ignoreFile} が通過した`);
+        assert.match(failures.join("\n"), /aislopignore/);
+      }
+      // H2: 明示理由付き allowExcludedFiles 登録なら許可
+      const allowedIgnore = checker.checkScopeIntegrity(
+        "/repo",
+        {
+          paths: ["scripts"],
+          allowExcludedFiles: [{ path: ".aislopignore", reason: "移行期間中の暫定許可" }],
+        },
+        okReportBase(),
+        mockScopeDeps(["scripts/a.mjs", ".aislopignore"]),
+      );
+      assert.deepEqual(allowedIgnore, []);
+
+      // M5: 既定（forbidSuppressingConfigs 未指定 / false）では抑止設定ファイルを過検出しない
+      const suppressingFiles = [
+        "docs/eslint.config.mjs",
+        ".eslintrc.json",
+        "types/x.d.ts",
+        "deno.json",
+        "bunfig.toml",
+        "bun.lock",
+        "sst.config.ts",
+        "astro.config.mjs",
+      ];
+      const defaultPass = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"] },
+        okReportBase(),
+        mockScopeDeps(["scripts/a.mjs", ...suppressingFiles]),
+      );
+      assert.deepEqual(defaultPass, []);
+
+      // M5: forbidSuppressingConfigs: true で全 8 種検出し、allowSuppressingConfigs 指定は除外
+      for (const cfg of suppressingFiles) {
+        const failures = checker.checkScopeIntegrity(
+          "/repo",
+          { paths: ["scripts"], forbidSuppressingConfigs: true },
+          okReportBase(),
+          mockScopeDeps(["scripts/a.mjs", cfg]),
+        );
+        assert.ok(failures.length > 0, `${cfg} が通過した`);
+        assert.match(failures.join("\n"), /suppressingConfig/);
+      }
+      const allowedCfg = checker.checkScopeIntegrity(
+        "/repo",
+        {
+          paths: ["scripts"],
+          forbidSuppressingConfigs: true,
+          allowSuppressingConfigs: ["types/x.d.ts"],
+        },
+        okReportBase(),
+        mockScopeDeps(["scripts/a.mjs", "types/x.d.ts"]),
+      );
+      assert.deepEqual(allowedCfg, []);
+    });
+
+    it("19. scope.aislopVersion と report.cliVersion が不一致なら aislopVersionMismatch で失敗する", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      const mismatch = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], aislopVersion: "0.22.2" },
+        okReportBase({ cliVersion: "0.23.0" }),
+        mockScopeDeps(["scripts/a.mjs"]),
+      );
+      assert.match(mismatch.join("\n"), /aislopVersionMismatch/);
+
+      const matched = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"], aislopVersion: "0.22.2" },
+        okReportBase({ cliVersion: "0.22.2" }),
+        mockScopeDeps(["scripts/a.mjs"]),
+      );
+      assert.deepEqual(matched, []);
+    });
+
+    it("20. allowExcludedFiles は理由付きなら通り、理由空文字はスキーマ検証で失敗する", () => {
+      assert.equal(typeof checker.checkScopeIntegrity, "function");
+      const pass = checker.checkScopeIntegrity(
+        "/repo",
+        {
+          paths: ["scripts"],
+          allowExcludedFiles: [{ path: "scripts/legacy.min.mjs", reason: "第三者配布物のため" }],
+        },
+        okReportBase(),
+        mockScopeDeps(["scripts/legacy.min.mjs"]),
+      );
+      assert.deepEqual(pass, []);
+
+      const bad = checker.checkScopeIntegrity(
+        "/repo",
+        {
+          paths: ["scripts"],
+          allowExcludedFiles: [{ path: "scripts/legacy.min.mjs", reason: "   " }],
+        },
+        okReportBase(),
+        mockScopeDeps(["scripts/legacy.min.mjs"]),
+      );
+      assert.ok(bad.length > 0);
+    });
+  });
+
+  describe("C. #59 結合・後方互換・設定バリデーション", () => {
+    it("21. scan が supportedFiles: 10・diagnostics: []（status 0）でも coverage または scope 違反があれば exit 1 で一致と言わない", async () => {
+      const covFail = [];
+      const covCode = await runChecks({
+        readList: () => baseList({ coverage: { requiredLanguages: ["Scala"] } }),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({
+          stdout: JSON.stringify(
+            okReportBase({
+              coverage: { supportedFiles: 10, unsupportedFiles: 2, dominantUnsupported: null, scoreable: true },
+            }),
+          ),
+          stderr: "",
+          status: 0,
+        }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: assert.fail,
+        logFailure: (m) => covFail.push(m),
+      });
+      assert.equal(covCode, 1);
+      assert.doesNotMatch(covFail.join("\n"), /一致します/);
+
+      const scopeFail = [];
+      const scopeCode = await runChecks({
+        readList: () => baseList({ scope: { paths: ["scripts"] } }),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(okReportBase()), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: assert.fail,
+        logFailure: (m) => scopeFail.push(m),
+        root: "/repo",
+        scopeDeps: mockScopeDeps(["scripts/a.min.mjs"]),
+      });
+      assert.equal(scopeCode, 1);
+      assert.match(scopeFail.join("\n"), /generatedArtifactName/);
+      assert.doesNotMatch(scopeFail.join("\n"), /一致します/);
+    });
+
+    it("22. 後方互換: coverage・scope 未宣言なら既存どおり exit 0 で通る", async () => {
+      const successes = [];
+      const code = await runChecks({
+        readList: () => baseList(),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(okReportBase()), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: (m) => successes.push(m),
+        logFailure: () => {},
+      });
+      assert.equal(code, 0);
+      assert.match(successes.join("\n"), /一致します/);
+    });
+
+    it("23. 不正設定（maxUnsupportedRatio 範囲外・空配列・git ls-files 非 0 終了）は fail-closed で exit 1", async () => {
+      for (const badCoverage of [
+        { maxUnsupportedRatio: 1.5 },
+        { maxUnsupportedRatio: -0.1 },
+        { requiredLanguages: [] },
+      ]) {
+        const failures = [];
+        const code = await runChecks({
+          readList: () => baseList({ coverage: badCoverage }),
+          resolve: () => "/resolved",
+          runBiome: () => ({ status: 0 }),
+          runScan: () => ({ stdout: JSON.stringify(okReportBase()), stderr: "", status: 0 }),
+          probeTool: () => true,
+          acceptedLabel: "scripts/aislop-accepted.json",
+          logSuccess: () => {},
+          logFailure: (m) => failures.push(m),
+        });
+        assert.equal(code, 1, JSON.stringify(badCoverage));
+        assert.ok(failures.length > 0);
+      }
+
+      const emptyPathsFail = [];
+      const emptyPathsCode = await runChecks({
+        readList: () => baseList({ scope: { paths: [] } }),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(okReportBase()), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: () => {},
+        logFailure: (m) => emptyPathsFail.push(m),
+        root: "/repo",
+        scopeDeps: mockScopeDeps([]),
+      });
+      assert.equal(emptyPathsCode, 1);
+      assert.ok(emptyPathsFail.length > 0);
+
+      const gitFail = checker.checkScopeIntegrity(
+        "/repo",
+        { paths: ["scripts"] },
+        okReportBase(),
+        mockScopeDeps([], { gitStatus: 128 }),
+      );
+      assert.ok(gitFail.length > 0);
+      assert.match(gitFail.join("\n"), /git ls-files/);
     });
   });
 });

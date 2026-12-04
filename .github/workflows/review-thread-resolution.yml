@@ -97,7 +97,7 @@ concurrency:
         || github.event.workflow_run.pull_requests[0].number
         || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'refresh-all')
         || format('run-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ inputs.wait_for_other_checks != 'false' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && (inputs.pr_number == '' || inputs.pr_number == 'null')) }}
+  cancel-in-progress: false
 
 jobs:
   unresolved-comments:

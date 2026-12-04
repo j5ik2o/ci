@@ -78,33 +78,32 @@ permissions:
   pull-requests: read
   statuses: write
 
-# One run per PR and mode. The PR number follows resolve_pr_number in the
-# script: an explicit pr_number (not empty, not "null") wins over the event's
-# PR. Event-driven refreshes cancel the older run. Cancellation never touches
-# the commit status: nothing newer cancels the newest run, and that run
-# publishes success or failure, or error when the evaluation fails after the
-# PR head is known (for example a GitHub API failure). CI gate runs queue
-# instead, because their job result feeds the caller's aggregate CI job.
-# Refresh-all runs (schedule, workflow_dispatch without pr_number) share one
-# queued group; non-PR issue comments get their own group and exit early.
-concurrency:
-  group: >-
-    ${{ format('review-thread-resolution-{0}-{1}',
-      inputs.wait_for_other_checks == 'false' && 'ci' || 'event',
-      (inputs.pr_number != '' && inputs.pr_number != 'null' && inputs.pr_number)
-        || github.event.pull_request.number
-        || (github.event.issue.pull_request && github.event.issue.number)
-        || github.event.workflow_run.pull_requests[0].number
-        || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'refresh-all')
-        || format('run-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ inputs.wait_for_other_checks != 'false' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && (inputs.pr_number == '' || inputs.pr_number == 'null')) }}
-
+# Every evaluation that writes the status of one PR runs in that PR's
+# concurrency group: event refreshes, CI gate runs, and each PR of a
+# refresh-all run. The group queues instead of cancelling, so a burst of
+# events never leaves a cancelled job on the PR, and each run reads the PR head
+# and the review state only after the previous run for that PR has written its
+# status. `queue: max` keeps up to 100 pending runs; the default single slot
+# would cancel a pending run when the next one arrives. The PR number follows
+# resolve_pr_number in the script: an explicit pr_number (not empty, not
+# "null") wins over the event's PR. Non-PR issue comments get their own group
+# and exit early.
 jobs:
   unresolved-comments:
     name: ${{ inputs.wait_for_other_checks == 'false' && 'Evaluate CI review-thread gate' || 'Refresh review-thread state' }}
+    if: ${{ !((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.pr_number == '' || inputs.pr_number == 'null')) }}
     runs-on: ubuntu-latest
-    # A single PR takes seconds; refresh-all takes about 4 seconds per open PR.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.pr_number == '' || inputs.pr_number == 'null') && 30 || 10 }}
+    timeout-minutes: 10
+    concurrency:
+      group: >-
+        ${{ format('review-thread-resolution-{0}',
+          ((inputs.pr_number != '' && inputs.pr_number != 'null' && format('pr-{0}', inputs.pr_number))
+            || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number))
+            || (github.event.issue.pull_request && format('pr-{0}', github.event.issue.number))
+            || (github.event.workflow_run.pull_requests[0].number && format('pr-{0}', github.event.workflow_run.pull_requests[0].number))
+            || format('run-{0}', github.run_id))) }}
+      cancel-in-progress: false
+      queue: max
     steps:
       - name: Checkout shared CI scripts
         uses: actions/checkout@v6
@@ -122,6 +121,71 @@ jobs:
           base_branch: ${{ inputs.base_branch }}
           required_context: ${{ inputs.required_context }}
           wait_for_other_checks: ${{ inputs.wait_for_other_checks }}
+          publish_status: ${{ inputs.publish_status }}
+          skip_status_for_dependabot: ${{ inputs.skip_status_for_dependabot }}
+          ignored_auto_report_patterns: ${{ inputs.ignored_auto_report_patterns }}
+          extra_ignored_auto_report_patterns: ${{ inputs.extra_ignored_auto_report_patterns }}
+          ignored_auto_report_author_patterns: ${{ inputs.ignored_auto_report_author_patterns }}
+          extra_ignored_auto_report_author_patterns: ${{ inputs.extra_ignored_auto_report_author_patterns }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+  # Refresh-all (schedule, workflow_dispatch without pr_number) evaluates each
+  # open PR in its own job, so each one joins that PR's concurrency group.
+  list-open-prs:
+    name: List open PRs
+    if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.pr_number == '' || inputs.pr_number == 'null') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      numbers: ${{ steps.list.outputs.numbers }}
+    steps:
+      - name: List open PRs for the base branch
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+        run: |
+          numbers="$(gh pr list --repo "$REPOSITORY" --base "$BASE_BRANCH" --state open --limit 256 --json number --jq '[.[].number]')"
+          printf 'numbers=%s\n' "$numbers" >> "$GITHUB_OUTPUT"
+          printf 'Open PRs targeting %s: %s\n' "$BASE_BRANCH" "$numbers"
+
+  refresh-open-pr:
+    name: Refresh review-thread state (#${{ matrix.pr_number }})
+    needs: list-open-prs
+    if: ${{ needs.list-open-prs.outputs.numbers != '' && needs.list-open-prs.outputs.numbers != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        pr_number: ${{ fromJSON(needs.list-open-prs.outputs.numbers) }}
+    concurrency:
+      group: ${{ format('review-thread-resolution-pr-{0}', matrix.pr_number) }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Checkout shared CI scripts
+        uses: actions/checkout@v6
+        with:
+          repository: j5ik2o/ci
+          ref: ${{ inputs.ci_ref }}
+          path: .shared-ci
+          persist-credentials: false
+
+      # A refresh-all run never fails on unresolved review state, whatever the
+      # mode input says.
+      - name: Evaluate review-thread state
+        uses: ./.shared-ci/actions/review-thread-resolution
+        with:
+          repository: ${{ github.repository }}
+          pr_number: ${{ matrix.pr_number }}
+          base_branch: ${{ inputs.base_branch }}
+          required_context: ${{ inputs.required_context }}
+          wait_for_other_checks: "true"
           publish_status: ${{ inputs.publish_status }}
           skip_status_for_dependabot: ${{ inputs.skip_status_for_dependabot }}
           ignored_auto_report_patterns: ${{ inputs.ignored_auto_report_patterns }}

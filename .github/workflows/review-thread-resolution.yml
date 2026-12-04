@@ -153,7 +153,9 @@ jobs:
           printf 'Open PRs targeting %s: %s\n' "$BASE_BRANCH" "$numbers"
 
   refresh-open-pr:
-    name: Refresh review-thread state (#${{ matrix.pr_number }})
+    # GitHub appends the PR number of each matrix entry to this name. A static
+    # name keeps the skipped job readable on PRs, where the matrix never expands.
+    name: Refresh review-thread state of an open PR
     needs: list-open-prs
     if: ${{ needs.list-open-prs.outputs.numbers != '' && needs.list-open-prs.outputs.numbers != '[]' }}
     runs-on: ubuntu-latest

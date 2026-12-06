@@ -22,7 +22,9 @@ anti-empty-pass checks below are mandatory, distribution is canonical
 - `bootstrap.mjs` — the fetch-and-run launcher. Caller repositories copy
   this file verbatim to `scripts/aislop-check-bootstrap.mjs` and do not
   edit the copy; fixes land here first and are then re-copied, the same
-  treatment as the review-thread-resolution caller file.
+  treatment as the review-thread-resolution caller file. Its design
+  rationale lives in [起動役（bootstrap.mjs）の設計](#起動役bootstrapmjsの設計)
+  below, so the single copied file stays under aislop's 400-line limit.
 - `bootstrap.test.mjs` — the bootstrap's own tests (`node --test`). These
   run only inside this repository; callers do not copy them and the pin
   does not cover them.
@@ -469,6 +471,50 @@ pins and declare the applicable fields in each caller's
 `scripts/aislop-accepted.json` to enable the checks. If a caller gets an
 unexpected false positive, revert that caller's pin PR to
 `aislop-check-v8`. Never move or delete tags.
+
+## 起動役（bootstrap.mjs）の設計
+
+`bootstrap.mjs` は呼び出し側が1ファイルだけ写して使う起動役である。写しは
+`scripts/aislop-check-bootstrap.mjs` に置き、`aislop-check-pin.json` の
+`files["bootstrap.mjs"]` と生バイトの SHA-256 で照合する。振る舞いを変えずに
+行数を減らすため、コードの意図と過去の issue の理由はこの節にまとめ、
+`bootstrap.mjs` 本体には短い案内だけを残す。
+
+- 自己照合: 起動直後に `verifySelfHash` で自分の SHA-256 を pin と照合し、
+  欠落・形式不正・不一致ならキャッシュにもネットワークにも触れずに終了する。
+  これはローカル編集や古い写しの取り残しへの多層防御であり、悪意ある改ざんの
+  主たる関門は `actions/aislop-bootstrap-verify` である（issue #52）。
+- 取得と実行: `check-aislop.mjs`（`test` のときは
+  `check-aislop.test.mjs` も）を
+  `raw.githubusercontent.com/j5ik2o/ci/<ref>/aislop/` から取り寄せ、pin の
+  SHA-256 と照合してから子プロセスで実行する。空の本文・リダイレクト・
+  ハッシュ不一致は失敗とする。
+- キャッシュ: 取得したファイルは利用者ごとのキャッシュ
+  （既定 `~/.cache/aislop-check/<ref>/`、`XDG_CACHE_HOME` があればその配下、
+  `AISLOP_CHECK_CACHE_DIR` で変更可）へ置く。リポジトリの中に置くと
+  取り寄せたファイルが aislop のスキャン対象に入るため、絶対パスへ解決した
+  うえでリポジトリ内なら書き込みの前に失敗する。キャッシュは ref ごとに
+  分かれ、使う前に必ずハッシュで照合するので複数のリポジトリで共有できる。
+  書き込みはプロセスごとの一時ファイルから rename で原子的に行い、並行する
+  `check` と `test` が書き込み途中のファイルを読まない（issue #21）。
+  `npm ci` が丸ごと消す `node_modules` の外に置くのは、検証済みのキャッシュを
+  毎回捨てないためでもある。
+- 制限時間: 起動役全体は 660 秒（`AISLOP_CHECK_RUN_TIMEOUT_MS` で変更可）で、
+  開始からの予算に取得の時間も含む。取得1回は 60 秒と残り予算の小さい方で
+  頭打ちにし、残りが無ければ取得も子の起動もしない（issue #25）。子には
+  残り時間だけを渡す。
+- プロセスツリー: 子は専用のプロセスグループで起動する。超過時はグループへ
+  SIGTERM を送り、猶予（既定10秒）の後に SIGKILL する。猶予は検査側の3秒より
+  長く取り、検査が scan のグループを終わらせる前に起動役が検査を殺さない
+  ようにする（issue #20）。強制終了の予約は、直接の子が先に終わっても解除
+  しない（issue #24）。起動役が SIGTERM / SIGINT を受けたら同じ信号を子の
+  グループへ転送し、全体タイマーを解除してから子の後始末を待つ。転送後の
+  再送はしない（issue #23）。Windows にはプロセスグループが無いため、直接の
+  子だけを終了する。
+- 行数の上限: aislop の `complexity/file-too-large` はコメントを含む物理行を
+  数え、上限400行・440行を超えると指摘する。呼び出し側は1ファイルを写す契約
+  なので補助モジュールへ分けられない。そのため設計の理由をこの節へ移し、
+  写しの本体は400行以下に保つ。
 
 ## Running the tests in this repository
 

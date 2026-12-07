@@ -71,6 +71,11 @@ on:
         required: false
         type: string
         default: v1
+      runs_on:
+        description: The job's runs-on as JSON, either a label string or a list of labels (for example '["self-hosted", "linux"]'). The default keeps GitHub's ubuntu-latest runner.
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
 
 permissions:
   contents: read
@@ -102,7 +107,7 @@ concurrency:
 jobs:
   unresolved-comments:
     name: ${{ inputs.wait_for_other_checks == 'false' && 'Evaluate CI review-thread gate' || 'Refresh review-thread state' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     # A single PR takes seconds; refresh-all takes about 4 seconds per open PR.
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.pr_number == '' || inputs.pr_number == 'null') && 30 || 10 }}
     steps:

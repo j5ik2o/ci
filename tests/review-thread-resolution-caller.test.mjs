@@ -276,3 +276,17 @@ describe("j5ik2o/ci review-thread-resolution caller workflow", () => {
     );
   });
 });
+
+describe("j5ik2o/ci review-thread-resolution reusable runner", () => {
+  it("takes runs-on from the runs_on input, whose default is GitHub's ubuntu-latest", () => {
+    const reusable = readReusableSpec();
+    const input = reusable.on.workflow_call.inputs.runs_on;
+    assert.ok(isPlainObject(input), "reusable workflow must declare the runs_on input");
+    assert.equal(input.type, "string");
+    assert.equal(input.required, false, "runs_on must be optional so existing callers keep working");
+    assert.equal(JSON.parse(input.default), "ubuntu-latest", "runs_on must default to ubuntu-latest");
+    for (const [name, job] of Object.entries(reusable.jobs)) {
+      assert.equal(job["runs-on"], "${{ fromJSON(inputs.runs_on) }}", `job ${name} must run on the runs_on input`);
+    }
+  });
+});

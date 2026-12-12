@@ -181,6 +181,7 @@ reset_logs() {
   : > "$tmpdir/sleeps.log"
   : > "$tmpdir/status-payloads.log"
   : > "$tmpdir/summary.md"
+  : > "$tmpdir/outputs"
 }
 
 run_script() {
@@ -196,7 +197,8 @@ run_script() {
   REPOSITORY="$repository" \
   BASE_BRANCH="main" \
   REQUIRED_CONTEXT="Check unresolved comments" \
-  PUBLISH_STATUS="true" \
+  PUBLISH_STATUS="${TEST_PUBLISH_STATUS:-true}" \
+  GITHUB_OUTPUT="$tmpdir/outputs" \
   SKIP_STATUS_FOR_DEPENDABOT="false" \
   EXTRA_IGNORED_AUTO_REPORT_PATTERNS="<!-- another-review-bot-summary -->" \
   EVENT_NAME="$1" \
@@ -294,6 +296,29 @@ expect_error_status "a response that is not JSON" GH_THREADS=not-json
 for fetch in reviewThreads comments reviews; do
   for body in empty blank; do
     expect_error_status "an $body $fetch response" GH_EMPTY_FETCH="$fetch" GH_EMPTY_BODY="$body"
+  done
+done
+
+# The composite action can read the result without using the exit code as a verdict.
+for mode in true false; do
+  for fixture in none paged page2-error; do
+    case "$fixture" in
+      none) expected=clear; expected_head=head-sha; expected_exit=0 ;;
+      paged)
+        expected=blocked; expected_head=head-sha; expected_exit=0
+        [[ "$mode" == true ]] || expected_exit=1
+        ;;
+      page2-error) expected=unavailable; expected_head=""; expected_exit=1 ;;
+    esac
+    reset_logs
+    GH_THREADS="$fixture" TEST_PUBLISH_STATUS=false run_script workflow_dispatch "$mode" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+    if [[ "$status" -ne "$expected_exit" || -s "$tmpdir/status-payloads.log" ]] \
+      || ! grep -Fxq "evaluation=$expected" "$tmpdir/outputs" \
+      || ! grep -Fxq "evaluated-head=$expected_head" "$tmpdir/outputs"; then
+      cat "$tmpdir/out.log" "$tmpdir/outputs" "$tmpdir/status-payloads.log" >&2
+      echo "$mode/$fixture must output $expected, exit $expected_exit, and publish no status (exit $status)." >&2
+      exit 1
+    fi
   done
 done
 

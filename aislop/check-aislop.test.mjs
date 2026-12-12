@@ -10,6 +10,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import * as nodeModule from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -64,6 +65,203 @@ const diagnosticOf = (finding) =>
     filePath: finding.file,
     message: finding.message,
   });
+
+describe("Scala の scan 完了証跡", () => {
+  const receipt = JSON.stringify({
+    version: 1, completed: ["src/試料.scala"], unreadable: [], rejectedTasks: 0,
+  }) + "\n";
+  const report = {
+    schemaVersion: "1", cliVersion: "0.24.0", score: 100,
+    coverage: { supportedFiles: 2, unsupportedFiles: 0 },
+    engines: { "ai-slop": { skipped: false, issues: 0 } },
+    diagnostics: [],
+  };
+
+  async function runScanCase(code, { result = report, status = 0, timeoutMs = 5_000 } = {}) {
+    const source = `
+      const { writeSync, closeSync } = require("node:fs");
+      const receipt = Buffer.from(${JSON.stringify(receipt)});
+      const printReport = () => { process.stdout.write(${JSON.stringify(JSON.stringify(result))}); process.exitCode = ${status}; };
+      ${code}
+    `;
+    const messages = [];
+    let reads = 0;
+    const outcome = await runChecks({
+      readList: () => {
+        reads += 1;
+        return { accepted: [], engines: ["ai-slop"], coverage: { requiredLanguages: [" SCALA "] } };
+      },
+      resolve: () => "/resolved",
+      runBiome: () => ({ status: 0 }),
+      runScan: (observeScala) => {
+        assert.equal(observeScala, true);
+        return checker.spawnScan(process.execPath, ["--eval", source], {
+          timeoutMs, maxBuffer: 1024 * 1024, observeScala,
+        });
+      },
+      probeTool: () => true,
+      logSuccess: () => {},
+      logFailure: (message) => messages.push(message),
+    });
+    assert.equal(reads, 1);
+    return { outcome, messages: messages.join("\n") };
+  }
+
+  it("分割した UTF-8 と通常 JSON を結合し、証跡と JSON がどちらから届いても照合する", async () => {
+    const receiptFirst = `
+      const offset = receipt.indexOf(Buffer.from("試")) + 1;
+      writeSync(3, receipt.subarray(0, offset));
+      setTimeout(() => { writeSync(3, receipt.subarray(offset)); closeSync(3); }, 30);
+      setTimeout(printReport, 60);
+    `;
+    const jsonFirst = `
+      printReport();
+      const offset = receipt.indexOf(Buffer.from("試")) + 1;
+      writeSync(3, receipt.subarray(0, offset));
+      setTimeout(() => { writeSync(3, receipt.subarray(offset)); closeSync(3); }, 30);
+    `;
+    const results = await Promise.all([runScanCase(receiptFirst), runScanCase(jsonFirst, { status: 1 })]);
+    assert.deepEqual(results.map(({ outcome }) => outcome), [0, 0]);
+  });
+
+  it("並行実行で別の scan や stderr の同形レコードを受け取らない", async () => {
+    const [complete, missing] = await Promise.all([
+      runScanCase("printReport(); setTimeout(() => writeSync(3, receipt), 40);"),
+      runScanCase("printReport(); process.stderr.write(receipt);"),
+    ]);
+    assert.equal(complete.outcome, 0);
+    assert.equal(missing.outcome, 1);
+    assert.match(missing.messages, /完了証跡がありません/);
+  });
+
+  it("直接の子が先に終了しても FD の EOF と遅れて届くバイトを待つ", {
+    skip: process.platform === "win32",
+  }, async () => {
+    const result = await runScanCase(`
+      printReport();
+      writeSync(3, receipt);
+      const grandchild = require("node:child_process").spawn(
+        process.execPath,
+        ["--eval", "setTimeout(() => require('node:fs').writeSync(3, 'trailing'), 80)"],
+        { stdio: ["ignore", "ignore", "ignore", 3] }
+      );
+      grandchild.unref();
+    `);
+    assert.equal(result.outcome, 1);
+    assert.match(result.messages, /終端が不正/);
+  });
+
+  it("切断・重複・余剰バイトを拒否する", async () => {
+    for (const code of [
+      "writeSync(3, receipt.subarray(0, -1));",
+      "writeSync(3, receipt); writeSync(3, receipt);",
+      "writeSync(3, receipt); writeSync(3, 'x');",
+      "writeSync(3, receipt.subarray(0, -1)); writeSync(3, ' \\n');",
+      "writeSync(3, '{no}\\n');",
+      "writeSync(3, Buffer.from([0xff, 0x0a]));",
+    ]) {
+      const result = await runScanCase(`printReport(); ${code}`);
+      assert.equal(result.outcome, 1);
+      assert.match(result.messages, /完了証跡/);
+    }
+  });
+
+  it("版・型・パス・完了件数・部分失敗を検証する", async () => {
+    const valid = JSON.parse(receipt);
+    const overrides = [
+      { version: 2 },
+      { completed: ["src/A.scala", "src/A.scala"] },
+      { completed: ["/abs/A.scala"] },
+      { completed: ["src/../A.scala"] },
+      { completed: ["src/A.SCALA"] },
+      { completed: ["src/A.scala", "src/B.scala", "src/C.scala"] },
+      { unreadable: ["src/B.sc"] },
+      { rejectedTasks: 1 },
+      { rejectedTasks: -1 },
+      { completed: [] },
+    ];
+    for (const override of overrides) {
+      const record = JSON.stringify({ ...valid, ...override }) + "\n";
+      const result = await runScanCase(`printReport(); writeSync(3, ${JSON.stringify(record)});`);
+      assert.equal(result.outcome, 1, record);
+      assert.match(result.messages, /Scala/);
+    }
+  });
+
+  it("通常 JSON と状態が合わない結果や異常終了を拒否する", async () => {
+    for (const override of [
+      { cliVersion: "0.24.1" },
+      { engines: { "ai-slop": { skipped: true } } },
+      { engines: { "ai-slop": { skipped: false, failed: true } } },
+      { coverage: { ...report.coverage, failedEngines: ["ai-slop"] } },
+    ]) {
+      const result = await runScanCase("printReport(); writeSync(3, receipt);", { result: { ...report, ...override } });
+      assert.equal(result.outcome, 1);
+      assert.match(result.messages, /通常結果が一致しません/);
+    }
+    const abnormal = await runScanCase("printReport(); writeSync(3, receipt);", { status: 2 });
+    assert.equal(abnormal.outcome, 1);
+    assert.match(abnormal.messages, /終了コードが 2/);
+    await assert.rejects(runScanCase("process.stdout.write('{'); writeSync(3, receipt);"), /JSON|出力を読めません/);
+  });
+
+  it("証跡の上限超過と scan のタイムアウトを拒否する", async () => {
+    await assert.rejects(
+      runScanCase("printReport(); for (let i = 0; i < 65; i += 1) writeSync(3, Buffer.alloc(65536));"),
+      /証跡がサイズ上限を超えました/,
+    );
+    await assert.rejects(
+      runScanCase("printReport(); writeSync(3, receipt); setInterval(() => {}, 60_000);", { timeoutMs: 250 }),
+      /scan が制限時間を超えた/,
+    );
+  });
+
+  it("子だけが終了しても FD を開いたままの子孫がいれば期限で検査を打ち切る", {
+    skip: process.platform === "win32",
+  }, async () => {
+    await assert.rejects(
+      runScanCase(`
+        printReport();
+        writeSync(3, receipt);
+        const grandchild = require("node:child_process").spawn(
+          process.execPath,
+          ["--eval", "setInterval(() => {}, 60_000)"],
+          { stdio: ["ignore", "ignore", "ignore", 3] }
+        );
+        grandchild.unref();
+      `, { timeoutMs: 400 }),
+      /scan が制限時間を超えた/,
+    );
+  });
+
+  it("固定 CLI と正本の入口で同じ Scala を解析した場合と除外した場合を区別する", (t) => {
+    if (!existsSync(config.aislopCli) || typeof nodeModule.registerHooks !== "function") {
+      return t.skip("対応 Node.js と aislop@0.24.0 が必要");
+    }
+    const version = spawnSync(process.execPath, [config.aislopCli, "--version"], { encoding: "utf8" });
+    if (version.stdout?.trim() !== "0.24.0") return t.skip("aislop@0.24.0 が必要");
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-scala-entry-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const accepted = path.join(dir, "accepted.json");
+    writeFileSync(accepted, JSON.stringify({
+      accepted: [],
+      engines: ["ai-slop"],
+      coverage: { requiredLanguages: [" SCALA "] },
+    }));
+    writeFileSync(path.join(dir, "Sample.scala"), "object Sample { def value: Int = 42 }\n");
+    writeFileSync(path.join(dir, "sample.mjs"), "export const value = 42;\n");
+    const runEntry = () => spawnSync(process.execPath, [
+      path.join(here, "check-aislop.mjs"), "--root", dir,
+      "--accepted", accepted, "--aislop-cli", config.aislopCli,
+    ], { cwd: dir, encoding: "utf8", timeout: 30_000 });
+    const included = runEntry();
+    assert.equal(included.status, 0, included.stderr);
+    writeFileSync(path.join(dir, ".aislopignore"), "**/*.scala\n");
+    const excluded = runEntry();
+    assert.equal(excluded.status, 1, excluded.stdout);
+    assert.match(excluded.stderr, /完了したファイルは 0 件/);
+  });
+});
 
 describe("resolveConfig", () => {
   it("既定ではカレントディレクトリをルートにし、一覧と aislop 本体をその下に置く", () => {

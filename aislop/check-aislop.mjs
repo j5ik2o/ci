@@ -63,6 +63,7 @@
  * 場合は scan が残る余地がある（起動役側も同じ構造である）。
  */
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   closeSync,
   lstatSync,
@@ -71,10 +72,11 @@ import {
   readSync,
   realpathSync,
   statSync,
+  writeSync,
 } from "node:fs";
-import { createRequire } from "node:module";
+import * as nodeModule from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const GATED_SEVERITIES = new Set(["error", "warning"]);
 const SCHEMA_VERSION = "1";
@@ -112,6 +114,12 @@ const PROBE_TIMEOUT_MS = 30_000;
 export const TREE_KILL_GRACE_MS = 3_000;
 /** 終了信号を送ったプロセスグループが消えたかを確かめる間隔（ミリ秒）。 */
 const GROUP_POLL_MS = 100;
+const SCALA_RECEIPT_FD = 3;
+const SCALA_RECEIPT_LIMIT = 4 * 1024 * 1024;
+const SCALA_RECEIPT_VERSION = 1;
+const SCALA_CLI_VERSION = "0.24.0";
+const SCALA_CLI_SHA256 =
+  "2f8a8128b5fcbcac3ef36036a2d65fc062a43e52134779ff901f92a9bf7bf240";
 
 /** ミリ秒指定の環境変数を読む。正の整数でなければ既定を返す。 */
 function timeoutFromEnv(value, fallback) {
@@ -420,6 +428,15 @@ export function validateCoverageConfig(coverageConfig) {
   return errors;
 }
 
+function normalizeRequiredLanguages(coverageConfig) {
+  return new Map(
+    (coverageConfig?.requiredLanguages ?? []).map((language) => {
+      const lower = language.toLowerCase();
+      return [lower.trim() === "scala" ? "scala" : lower, language];
+    }),
+  );
+}
+
 /**
  * 受け入れ一覧の任意欄 `scope` のスキーマを検証し、不備の配列を返す（空なら妥当）。
  */
@@ -554,7 +571,7 @@ export function formatCoverageSummary(report) {
  * `coverageConfig` が宣言されていれば、言語別カバレッジ・未解析比率・主未解析言語も
  * fail-closed で検証する。問題が無ければ null。
  */
-export function checkCoverage(report, coverageConfig) {
+export function checkCoverage(report, coverageConfig, requiredLanguages) {
   const count = scanFileCount(report);
   if (count === null) {
     return "スキャンの対象ファイル数を確認できません（coverage.supportedFiles も summary.files もありません）。何も見ていない scan を通さないため、aislop の出力の形が変わっていないか確かめてください";
@@ -565,9 +582,12 @@ export function checkCoverage(report, coverageConfig) {
   if (coverageConfig === undefined) {
     return null;
   }
-  const schemaErrors = validateCoverageConfig(coverageConfig);
-  if (schemaErrors.length > 0) {
-    return `coverage 設定が不正です: ${schemaErrors.join(" ")}`;
+  if (requiredLanguages === undefined) {
+    const schemaErrors = validateCoverageConfig(coverageConfig);
+    if (schemaErrors.length > 0) {
+      return `coverage 設定が不正です: ${schemaErrors.join(" ")}`;
+    }
+    requiredLanguages = normalizeRequiredLanguages(coverageConfig);
   }
 
   const rawUnsupported = report?.coverage?.unsupportedFiles;
@@ -587,11 +607,8 @@ export function checkCoverage(report, coverageConfig) {
     if (!hasValidUnsupported) {
       return `requiredLanguages (${coverageConfig.requiredLanguages.join(", ")}) が宣言されていますが、coverage.unsupportedFiles を確認できません（確認不能のため失敗にします）`;
     }
-    const requiredLower = new Map(
-      coverageConfig.requiredLanguages.map((lang) => [lang.toLowerCase(), lang]),
-    );
-    if (dominant !== null && requiredLower.has(dominant.toLowerCase())) {
-      return `要求言語 ${requiredLower.get(dominant.toLowerCase())} が未解析です（supportedFiles=${count}、unsupportedFiles=${rawUnsupported}、dominantUnsupported=${dominant}）`;
+    if (dominant !== null && requiredLanguages.has(dominant.toLowerCase())) {
+      return `要求言語 ${requiredLanguages.get(dominant.toLowerCase())} が未解析です（supportedFiles=${count}、unsupportedFiles=${rawUnsupported}、dominantUnsupported=${dominant}）`;
     }
     if (hasLanguageBreakdown) {
       const langEntries = new Map(
@@ -600,7 +617,7 @@ export function checkCoverage(report, coverageConfig) {
           { name: k, counts: v },
         ]),
       );
-      for (const [lower, original] of requiredLower.entries()) {
+      for (const [lower, original] of requiredLanguages) {
         const entry = langEntries.get(lower);
         const langSupported = entry?.counts?.supported;
         const langUnsupported = entry?.counts?.unsupported;
@@ -1027,13 +1044,13 @@ export function assertReportShape(report) {
 }
 
 /** 一覧と scan の JSON から、落ちる理由を文の配列で返す。空なら通る。 */
-export function checkReport(list, report, probeTool) {
+export function checkReport(list, report, probeTool, requiredLanguages) {
   const { unlisted, resolved } = compareFindings(
     list.accepted,
     report.diagnostics,
   );
   const failures = [];
-  const coverageProblem = checkCoverage(report, list.coverage);
+  const coverageProblem = checkCoverage(report, list.coverage, requiredLanguages);
   if (coverageProblem !== null) {
     failures.push(
       `aislop のスキャンが対象を見ていない疑いがあります。${coverageProblem}。`,
@@ -1105,10 +1122,19 @@ export function checkReport(list, report, probeTool) {
  * が済んでから同じ信号で死ぬ。Windows ではプロセスグループが無いため、
  * 直接の子だけを終了する。
  */
-export function spawnScan(command, args, { cwd, env, timeoutMs, maxBuffer }) {
+export function spawnScan(command, args, { cwd, env, timeoutMs, maxBuffer, observeScala = false }) {
   return new Promise((resolvePromise) => {
     const useGroup = process.platform !== "win32";
-    const child = spawn(command, args, { cwd, env, detached: useGroup });
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      detached: useGroup,
+      stdio: observeScala ? ["pipe", "pipe", "pipe", "pipe"] : "pipe",
+    });
+    const receiptPipe = child.stdio[SCALA_RECEIPT_FD];
+    const receiptChunks = [];
+    let receiptBytes = 0;
+    let receiptEnded = false;
     let stdout = "";
     let stderr = "";
     let failure = null;
@@ -1146,7 +1172,14 @@ export function spawnScan(command, args, { cwd, env, timeoutMs, maxBuffer }) {
       } else if (failure) {
         resolvePromise({ error: failure, stdout, stderr, status: null });
       } else {
-        resolvePromise({ stdout, stderr, status: closeStatus });
+        resolvePromise({
+          stdout,
+          stderr,
+          status: closeStatus,
+          ...(observeScala && {
+            scalaReceipt: receiptEnded ? Buffer.concat(receiptChunks, receiptBytes) : undefined,
+          }),
+        });
       }
     };
     const onSigterm = () => forward("SIGTERM");
@@ -1184,6 +1217,28 @@ export function spawnScan(command, args, { cwd, env, timeoutMs, maxBuffer }) {
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
     });
+    if (receiptPipe) {
+      const abortReceipt = (message) => {
+        if (failure) return;
+        failure = Object.assign(new Error(message), { code: "SCALA_RECEIPT" });
+        escalation.signalGroup("SIGKILL");
+      };
+      receiptPipe.on("data", (chunk) => {
+        if (failure) return;
+        receiptBytes += chunk.length;
+        if (receiptBytes > SCALA_RECEIPT_LIMIT) {
+          abortReceipt("Scala 解析の証跡がサイズ上限を超えました。");
+          return;
+        }
+        receiptChunks.push(chunk);
+      });
+      receiptPipe.on("end", () => {
+        receiptEnded = true;
+      });
+      receiptPipe.on("error", () => {
+        abortReceipt("Scala 解析の証跡の受信に失敗しました。");
+      });
+    }
     child.on("error", (error) => {
       if (closed) return;
       closed = true;
@@ -1276,6 +1331,7 @@ export function scan(result) {
         "aislop の scan が制限時間を超えたため、失敗にします。scan が止まっている可能性があります。制限時間は AISLOP_CHECK_SCAN_TIMEOUT_MS で変更できます（既定は600秒です）。",
       );
     }
+    if (result.error.code === "SCALA_RECEIPT") throw result.error;
     throw new Error(`aislop を起動できませんでした: ${result.error.message}`);
   }
   let report;
@@ -1376,7 +1432,122 @@ export function createProbeTool({
  * （oxlint など、実体の隣に置かれる）へ届かないため、実パスへ直してから作る。
  */
 export function createAislopRequire(cliPath) {
-  return createRequire(realPath(cliPath));
+  return nodeModule.createRequire(realPath(cliPath));
+}
+
+function scalaScanArgs(cliPath) {
+  if (typeof nodeModule.registerHooks !== "function") {
+    throw new Error(`Scala 解析の観測に対応していない Node.js です（${process.version}）。module.registerHooks を備えた Node.js を使用してください。`);
+  }
+  const preload = `import { registerScalaObserver } from ${JSON.stringify(import.meta.url)}; registerScalaObserver();`;
+  return ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, cliPath, "scan", "--json"];
+}
+
+export function registerScalaObserver() {
+  const entry = pathToFileURL(realpathSync(process.argv[1])).href;
+  nodeModule.registerHooks({
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (url !== entry) return loaded;
+      const source = Buffer.from(loaded.source ?? "");
+      const sha256 = createHash("sha256").update(source).digest("hex");
+      if (sha256 !== SCALA_CLI_SHA256) {
+        throw new Error(`Scala 解析の観測に対応していない aislop CLI ハッシュです（対応: ${SCALA_CLI_VERSION} の固定配布物）。`);
+      }
+      return { ...loaded, source: instrumentScalaScan(source.toString("utf8")) };
+    },
+  });
+}
+
+function instrumentScalaScan(source) {
+  function replaceOnce(before, after) {
+    const start = source.indexOf(before);
+    if (start === -1 || source.indexOf(before, start + before.length) !== -1) {
+      throw new Error("固定 aislop CLI の Scala 観測点を特定できません。");
+    }
+    source = source.slice(0, start) + after + source.slice(start + before.length);
+  }
+  const start = "const detectScalaPatterns = async (context) => {";
+  replaceOnce(start, [
+    `import { writeScalaReceipt as __writeScalaReceipt } from ${JSON.stringify(import.meta.url)};`,
+    "const __scalaReceipt = { completed: [], unreadable: [] };",
+    start,
+  ].join("\n"));
+  const read = "continue;\n\t\t}\n\t\tconst relPath = relativePosix(context.rootDirectory, filePath);\n\t\tconst masked = maskStringsAndComments$1(raw, path.extname(filePath));";
+  replaceOnce(read, "__scalaReceipt.unreadable.push(relativePosix(context.rootDirectory, filePath)); " + read);
+  const nonProduction = "if (isNonProductionPath(relPath) || SCALA_TEST_PATH_RE.test(relPath)) continue;";
+  replaceOnce(nonProduction, nonProduction.replace("continue;", "{ __scalaReceipt.completed.push(relPath); continue; }"));
+  const last = "diagnostics.push(...detectBroadCatches(masked, relPath, catches));";
+  replaceOnce(last, last + "\n\t\t__scalaReceipt.completed.push(relPath);");
+  const join = "detectUnknownDirectives(context)\n\t\t]);";
+  replaceOnce(join, join + '\n\t\t__writeScalaReceipt(__scalaReceipt, results.filter(result => result.status === "rejected").length);');
+  return source;
+}
+
+export function writeScalaReceipt({ completed, unreadable }, rejectedTasks) {
+  const record = { version: SCALA_RECEIPT_VERSION, completed, unreadable, rejectedTasks };
+  const data = Buffer.from(JSON.stringify(record) + "\n");
+  if (data.length > SCALA_RECEIPT_LIMIT) {
+    throw new Error("Scala 解析の証跡がサイズ上限を超えました。");
+  }
+  let offset = 0;
+  while (offset < data.length) {
+    let written;
+    try {
+      written = writeSync(SCALA_RECEIPT_FD, data, offset, data.length - offset);
+    } catch (error) {
+      if (error.code === "EINTR") continue;
+      throw error;
+    }
+    if (written <= 0) throw new Error("Scala 解析の証跡を書き込めませんでした。");
+    offset += written;
+  }
+}
+
+function checkScalaAnalysis(receipt, report) {
+  if (!receipt?.length) return "Scala 解析の完了証跡がありません。";
+  let record;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(receipt);
+    if (!text.endsWith("\n") || text.indexOf("\n") !== text.length - 1) {
+      return "Scala 解析の完了証跡の終端が不正です。";
+    }
+    const body = text.slice(0, -1);
+    record = JSON.parse(body);
+    if (JSON.stringify(record) !== body) return "Scala 解析の完了証跡の形式が不正です。";
+  } catch {
+    return "Scala 解析の完了証跡を読み取れません。";
+  }
+  if (!isPlainObject(record) || Object.keys(record).length !== 4 ||
+      record.version !== SCALA_RECEIPT_VERSION ||
+      !Array.isArray(record.completed) || !Array.isArray(record.unreadable) ||
+      !Number.isSafeInteger(record.rejectedTasks) || record.rejectedTasks < 0) {
+    return "Scala 解析の完了証跡の形式が不正です。";
+  }
+  const files = [...record.completed, ...record.unreadable];
+  if (!files.every(isScalaReceiptPath) || new Set(files).size !== files.length) {
+    return "Scala 解析の完了証跡に不正なパスまたは重複があります。";
+  }
+  const engine = report.engines?.["ai-slop"];
+  const failedEngines = report.coverage?.failedEngines;
+  const supported = report.coverage?.supportedFiles;
+  if (report.cliVersion !== SCALA_CLI_VERSION || engine?.skipped !== false ||
+      (engine.failed !== undefined && engine.failed !== false) ||
+      (failedEngines !== undefined && (!Array.isArray(failedEngines) || failedEngines.includes("ai-slop"))) ||
+      !Number.isSafeInteger(supported) || supported < files.length) {
+    return "Scala 解析の完了証跡と aislop の通常結果が一致しません。";
+  }
+  if (record.unreadable.length > 0 || record.rejectedTasks > 0) {
+    return `Scala 解析の完了を確認できません（Scala 読取失敗 ${record.unreadable.length} 件、ai-slop 内で拒絶された処理 ${record.rejectedTasks} 件）。`;
+  }
+  if (record.completed.length === 0) return "Scala の適用規則が完了したファイルは 0 件です。";
+  return null;
+}
+
+function isScalaReceiptPath(file) {
+  return typeof file === "string" && /\.(scala|sc)$/.test(file) &&
+    !/^[a-z]:/i.test(file) && !/[\\\0]/.test(file) &&
+    file.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 /**
@@ -1420,9 +1591,15 @@ export async function runChecks({
     );
   }
   assertBiomeRuns(runBiome(resolve(TOOL_SPECIFIERS["@biomejs/biome"])));
-  const scanResult = await runScan();
+  const requiredLanguages = normalizeRequiredLanguages(list.coverage);
+  const observeScala = requiredLanguages.has("scala");
+  const scanResult = await runScan(observeScala);
   const report = scan(scanResult);
-  const failures = checkReport(list, report, probeTool);
+  const failures = checkReport(list, report, probeTool, requiredLanguages);
+  if (observeScala) {
+    const problem = checkScalaAnalysis(scanResult.scalaReceipt, report);
+    if (problem !== null) failures.push(problem);
+  }
   if (list.scope !== undefined) {
     if (typeof root !== "string" || root.length === 0) {
       failures.push(
@@ -1470,12 +1647,15 @@ async function main() {
         [path.join(path.dirname(biomePackageJson), "bin", "biome"), "--version"],
         { encoding: "utf8", timeout: PROBE_TIMEOUT_MS },
       ),
-    runScan: () =>
-      spawnScan(process.execPath, [config.aislopCli, "scan", "--json"], {
+    runScan: (observeScala) =>
+      spawnScan(process.execPath, observeScala
+        ? scalaScanArgs(config.aislopCli)
+        : [config.aislopCli, "scan", "--json"], {
         cwd: config.root,
         env: { ...process.env, ...AISLOP_ENV },
         maxBuffer: 64 * 1024 * 1024,
         timeoutMs: config.scanTimeoutMs,
+        observeScala,
       }),
     probeTool: createProbeTool({
       resolve,

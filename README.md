@@ -136,6 +136,21 @@ with:
     another-review-bot	## Automated Review Summary
 ```
 
+### Composite action results
+
+For a single PR, the composite action exposes `evaluation` and
+`evaluated-head`. A caller that publishes its own commit status can set
+`publish_status: "false"` to keep the action read-only on GitHub.
+
+- `clear` means all review data was read and no unresolved items remain.
+- `blocked` means all review data was read and unresolved threads or unacknowledged comments remain.
+- `unavailable` means evaluation could not finish. A missing output also leaves the caller without a verdict.
+
+The action supplies `evaluated-head` for `clear` and `blocked`. Before writing
+a status, check that the SHA still belongs to the current PR head. Use
+`continue-on-error: true` if a subsequent step needs to read the output when
+the action exits with an error.
+
 ## TAKT Review
 
 The caller repository keeps the trigger policy. The shared workflow resolves and

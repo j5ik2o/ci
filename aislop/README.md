@@ -112,7 +112,28 @@ exit 1. See the language-reporting limit below.
   `maxUnsupportedRatio` (default `0` in this fallback). Without language
   counts, a pass does not establish that a required language is present or
   was analyzed. For example, a report with only other languages and
-  `unsupportedFiles: 0` can pass.
+  `unsupportedFiles: 0` can pass for languages other than Scala.
+- If `requiredLanguages` includes Scala (case and surrounding whitespace
+  are ignored for Scala), the checker also requires completion of the
+  applicable Scala-specific `ai-slop` rules on at least one selected,
+  non-generated `.scala` or `.sc` file. A Spec alone qualifies when its
+  applicable rules complete. A Scala read failure or a rejected task in
+  `ai-slop` fails the check even if another file completed. This verifies
+  the selected Scala rules. Repository-wide Scala coverage and completion
+  in other engines are outside this guarantee.
+- The Scala check uses the fixed npm distribution of `aislop@0.24.0` and
+  a Node.js runtime with `module.registerHooks` (for example, Node 22.15+
+  or Node 24). The checker verifies the loaded CLI bytes and observes
+  the same scan through a dedicated pipe. It trusts the pinned checker,
+  the fixed CLI and the code loaded in the execution environment. Code
+  running in the scan child can also access the pipe. Updating the fixed
+  CLI requires checking its observation points and rerunning the normal,
+  exclusion and failure cases. Runs without a Scala requirement keep the
+  existing scan invocation and Node.js requirements.
+- Language-level `supported` and `unsupported` counts are printed when
+  the CLI provides them. The npm distribution of `aislop@0.24.0` supplies
+  aggregate counts. Its Scala rule completion check leaves those counts
+  as reported by the CLI.
 - `maxUnsupportedRatio`: finite number in `[0, 1]`. Fails when
   `unsupportedFiles` is missing or the overall ratio exceeds the limit,
   including when the report contains language counts.

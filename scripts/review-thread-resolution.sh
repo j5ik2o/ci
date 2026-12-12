@@ -542,6 +542,8 @@ check_pr() {
   local result=0
 
   ERROR_STATUS_SHA=""
+  EVALUATION=unavailable
+  EVALUATED_HEAD=""
   evaluate_pr "$1" || result=$?
   if [[ "$result" -eq 1 && -n "$ERROR_STATUS_SHA" ]]; then
     publish_status "$ERROR_STATUS_SHA" error "Review-thread evaluation failed; see the workflow run." || true
@@ -648,13 +650,16 @@ evaluate_pr() {
     printf '%s\n' "$summary"
   fi
 
+  EVALUATED_HEAD="$head_ref_oid"
   if [[ "$unresolved_count" -eq 0 && "$unacknowledged_count" -eq 0 ]]; then
+    EVALUATION=clear
     if [[ "$can_publish_status" -eq 1 ]]; then
       publish_status "$head_ref_oid" success || return 1
     fi
     return 0
   fi
 
+  EVALUATION=blocked
   if [[ "$can_publish_status" -eq 1 ]]; then
     publish_status "$head_ref_oid" failure || return 1
   fi
@@ -699,6 +704,10 @@ run_single_pr() {
   check_pr "$PR_NUMBER"
   result=$?
   set -e
+
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'evaluation=%s\nevaluated-head=%s\n' "$EVALUATION" "$EVALUATED_HEAD" >> "$GITHUB_OUTPUT"
+  fi
 
   if [[ "$result" -eq 2 ]]; then
     if bool_is_true "$WAIT_FOR_OTHER_CHECKS"; then

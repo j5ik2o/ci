@@ -833,21 +833,77 @@ describe("実際の aislop との照合", () => {
   // TOOL_SPECIFIERS で確かめない指定子と、その理由。
   const notChecked = {
     "expo-doctor/package.json": "Expo のプロジェクトでだけ使う",
+    "expo-doctor-node20/package.json":
+      "Expo のプロジェクトでだけ使う（Node 20 向け互換エイリアス）",
     "typescript/lib/tsc.js": "lint.typecheck が既定の false のままなら使わない",
+  };
+  const extractResolveSpecifiers = (source) =>
+    new Set(
+      [
+        ...source.matchAll(
+          /(?:[\w$]*[Rr]equire[\w$]*|import\.meta)\.resolve\(\s*(["'`])([^"'`]+)\1(?:\s*,|\s*\))/g,
+        ),
+      ].map((match) => match[2]),
+    );
+  const checkResolvedSpecifiers = (source) => {
+    const specifiers = extractResolveSpecifiers(source);
+    const required = Object.values(TOOL_SPECIFIERS);
+    const allowed = new Set([...required, ...Object.keys(notChecked)]);
+    return {
+      missingRequired: required.filter((spec) => !specifiers.has(spec)).sort(),
+      unknownSpecifiers: [...specifiers]
+        .filter((spec) => !allowed.has(spec))
+        .sort(),
+    };
   };
   const hasAislop = existsSync(config.aislopCli);
 
-  it("aislop の dist が自分の場所から resolve する道具は、TOOL_SPECIFIERS と確かめない一覧で尽きる", { skip: !hasAislop }, () => {
-    const source = readFileSync(config.aislopCli, "utf8");
-    const specifiers = new Set(
-      [...source.matchAll(/[\w$]*[Rr]equire[\w$]*\.resolve\((["'`])([^"'`]+)\1\)/g)].map(
-        (match) => match[2],
+  it("resolve 指定子の照合は import.meta.resolve を含め、未登録指定子と TOOL_SPECIFIERS 欠落を検出する", () => {
+    const base = [
+      'requireFromAislop.resolve("knip")',
+      'esmRequire$2.resolve("@biomejs/biome/package.json")',
+      'esmRequire$1.resolve("oxlint")',
+      'esmRequire.resolve("typescript/lib/tsc.js")',
+    ].join("\n");
+    const v0240 = `${base}\nesmRequire.resolve("expo-doctor/package.json")`;
+    const v0241 = [
+      base,
+      'import.meta.resolve("expo-doctor/package.json")',
+      'import.meta.resolve("expo-doctor-node20/package.json")',
+    ].join("\n");
+
+    assert.deepEqual(checkResolvedSpecifiers(v0240), {
+      missingRequired: [],
+      unknownSpecifiers: [],
+    });
+    assert.deepEqual(checkResolvedSpecifiers(v0241), {
+      missingRequired: [],
+      unknownSpecifiers: [],
+    });
+    assert.deepEqual(
+      checkResolvedSpecifiers(
+        `${v0241}\nimport.meta.resolve("unknown-tool/package.json")\nrequire.resolve("extra-tool")`,
       ),
+      {
+        missingRequired: [],
+        unknownSpecifiers: ["extra-tool", "unknown-tool/package.json"],
+      },
     );
     assert.deepEqual(
-      [...specifiers].sort(),
-      [...Object.values(TOOL_SPECIFIERS), ...Object.keys(notChecked)].sort(),
+      checkResolvedSpecifiers(v0241.replace('requireFromAislop.resolve("knip")', "")),
+      {
+        missingRequired: ["knip"],
+        unknownSpecifiers: [],
+      },
     );
+  });
+
+  it("aislop の dist が自分の場所から resolve する道具は、TOOL_SPECIFIERS と確かめない一覧で尽きる", { skip: !hasAislop }, () => {
+    const source = readFileSync(config.aislopCli, "utf8");
+    assert.deepEqual(checkResolvedSpecifiers(source), {
+      missingRequired: [],
+      unknownSpecifiers: [],
+    });
   });
 
   it("AISLOP_ENV を渡すと、CI=true の既定の設定でも利用統計を組み立てない", { skip: !hasAislop }, () => {

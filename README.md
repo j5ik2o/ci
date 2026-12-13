@@ -76,16 +76,22 @@ type; all other runs are event refreshes.
 For branch protection, prefer requiring the synthetic status context
 `Check unresolved comments`. Event-driven refresh runs publish that context but
 do not fail the workflow job for unresolved review state. Do not require the
-`Refresh review-thread state` job: refresh runs for the same PR share one
-concurrency group, and a newer event cancels the older run. Cancellation
-never touches the status: the newest run publishes `success` or `failure`. If
-its evaluation fails after the PR head is known, for example on a GitHub API
-failure, it tries to publish `error`, so an earlier `success` on the same head
-does not stay. If GitHub also rejects that `error` write, or the evaluation
-fails before the head is known, or the job times out, the previous status
-stays unchanged and only the run shows as failed; rerun the refresh once the
-API recovers. Refresh-all runs (`schedule`, `workflow_dispatch` without
-`pr_number`) share one queued group.
+`Refresh review-thread state` job, because it succeeds even with unresolved
+review state. Every run that writes the status of a PR, whether an event
+refresh, a CI gate run, or one PR of a refresh-all run, joins that PR's
+concurrency group with `queue: max`. Runs for the same PR wait for each other
+instead of cancelling, so a burst of reviews and comments leaves no cancelled
+job on the PR, and each run reads the PR head and the review state only after
+the previous run has written its status. The group holds up to 100 pending
+runs; GitHub cancels runs beyond that. Each run publishes `success` or
+`failure` on the head it evaluated. If its evaluation fails after the PR head
+is known, for example on a GitHub API failure, it tries to publish `error`,
+so an earlier `success` on the same head does not stay. If GitHub also
+rejects that `error` write, or the evaluation fails before the head is known,
+or the job times out, the previous status stays unchanged and only the run
+shows as failed; rerun the refresh once the API recovers. Refresh-all runs
+(`schedule`, `workflow_dispatch` without `pr_number`) list the open PRs and
+evaluate each one in its own matrix job (at most 256 PRs).
 
 The refresh never waits for other PR checks. It evaluates the review state as
 it is at that moment and publishes `success` or `failure` right away, so it

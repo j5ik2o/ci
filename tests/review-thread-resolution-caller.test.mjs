@@ -276,3 +276,30 @@ describe("j5ik2o/ci review-thread-resolution caller workflow", () => {
     );
   });
 });
+
+describe("j5ik2o/ci review-thread-resolution reusable workflow concurrency", () => {
+  it("queues every status-writing job in its PR's group and never cancels", () => {
+    const reusable = readReusableSpec();
+    assert.ok(
+      !Object.hasOwn(reusable, "concurrency"),
+      "workflow-level concurrency must not be set; each status-writing job carries its PR's group",
+    );
+    const evaluating = Object.entries(reusable.jobs).filter(([, job]) =>
+      (job.steps ?? []).some((step) => step.uses === "./.shared-ci/actions/review-thread-resolution"),
+    );
+    assert.deepEqual(
+      evaluating.map(([id]) => id).sort(),
+      ["refresh-open-pr", "unresolved-comments"],
+    );
+    for (const [id, job] of evaluating) {
+      assert.ok(isPlainObject(job.concurrency), `jobs.${id}.concurrency must be a mapping`);
+      assert.equal(job.concurrency["cancel-in-progress"], false, `jobs.${id} must not cancel in progress`);
+      assert.equal(job.concurrency.queue, "max", `jobs.${id} must queue up to the GitHub limit`);
+      assert.match(
+        String(job.concurrency.group),
+        /review-thread-resolution-.*pr-\{0\}/s,
+        `jobs.${id} must use the shared per-PR group name`,
+      );
+    }
+  });
+});

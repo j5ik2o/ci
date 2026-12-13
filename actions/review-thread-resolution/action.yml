@@ -58,10 +58,18 @@ inputs:
     description: Additional newline-separated author and literal substring pairs appended to ignored_auto_report_author_patterns.
     required: false
     default: ""
+outputs:
+  evaluation:
+    description: "For one PR: clear after all reads and no unresolved items, blocked for unresolved items, unavailable if evaluation could not finish."
+    value: ${{ steps.evaluate.outputs.evaluation }}
+  evaluated-head:
+    description: "Commit SHA evaluated for clear or blocked. Empty for unavailable."
+    value: ${{ steps.evaluate.outputs.evaluated-head }}
 runs:
   using: composite
   steps:
     - name: Evaluate review-thread state
+      id: evaluate
       shell: bash
       env:
         REPOSITORY: ${{ inputs.repository }}

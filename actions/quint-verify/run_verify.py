@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -21,6 +22,22 @@ import time
 from typing import Iterable, Literal, Optional, Sequence
 
 Mode = Literal["pr", "full"]
+PrefetchStatus = Literal[
+    "skipped-no-specs",
+    "skipped-no-version",
+    "already-present",
+    "downloaded",
+    "failed",
+]
+
+PREFETCH_SPEC_MODULE = "quint_verify_prefetch"
+PREFETCH_SPEC_SOURCE = f"""module {PREFETCH_SPEC_MODULE} {{
+  var x: int
+  action init = x' = 0
+  action step = x' = x
+  val inv = x == 0
+}}
+"""
 
 COMMENT_OR_STRING_RE = re.compile(
     r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/'
@@ -545,6 +562,87 @@ def run_single_spec(
     )
 
 
+def quint_home() -> Path:
+    override = os.environ.get("QUINT_HOME")
+    if override:
+        return Path(override)
+    return Path.home() / ".quint"
+
+
+def apalache_dist_dir(apalache_version: str) -> Path:
+    return quint_home() / f"apalache-dist-{apalache_version}"
+
+
+def is_apalache_present(apalache_version: str) -> bool:
+    apalache_root = apalache_dist_dir(apalache_version) / "apalache"
+    return (apalache_root / "bin" / "apalache-mc").is_file() and (
+        apalache_root / "lib" / "apalache.jar"
+    ).is_file()
+
+
+@dataclass(frozen=True)
+class PrefetchResult:
+    status: PrefetchStatus
+
+    @property
+    def should_save(self) -> bool:
+        return self.status == "downloaded"
+
+
+def prefetch_apalache(
+    apalache_version: Optional[str],
+    has_selected_specs: bool,
+    quint_bin: str = "quint",
+    timeout_sec: int = 300,
+    grace_sec: float = 5.0,
+) -> PrefetchResult:
+    if not has_selected_specs:
+        return PrefetchResult(status="skipped-no-specs")
+    if not apalache_version:
+        return PrefetchResult(status="skipped-no-version")
+    if is_apalache_present(apalache_version):
+        return PrefetchResult(status="already-present")
+
+    # Quint treats the distribution as installed once bin/apalache-mc exists,
+    # so a partially extracted directory must go before Quint looks at it.
+    dist_dir = apalache_dist_dir(apalache_version)
+    shutil.rmtree(dist_dir, ignore_errors=True)
+
+    with tempfile.TemporaryDirectory(prefix="quint-verify-prefetch-") as tmpdir:
+        spec_dir = Path(tmpdir)
+        spec_file = f"{PREFETCH_SPEC_MODULE}.qnt"
+        (spec_dir / spec_file).write_text(PREFETCH_SPEC_SOURCE, encoding="utf-8")
+        result = run_single_spec(
+            entry=SpecEntry(
+                spec=spec_file,
+                invariant="inv",
+                max_steps=1,
+                main=PREFETCH_SPEC_MODULE,
+                timeout_sec=timeout_sec,
+            ),
+            working_dir=spec_dir,
+            mode="pr",
+            quint_bin=quint_bin,
+            apalache_version=apalache_version,
+            grace_sec=grace_sec,
+        )
+
+    if result.exit_code == 0 and is_apalache_present(apalache_version):
+        return PrefetchResult(status="downloaded")
+
+    shutil.rmtree(dist_dir, ignore_errors=True)
+    return PrefetchResult(status="failed")
+
+
+def write_github_output(values: dict[str, str]) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    with open(output_path, "a", encoding="utf-8") as fh:
+        for key, value in values.items():
+            fh.write(f"{key}={value}\n")
+
+
 def format_summary_table(results: Sequence[SpecResult]) -> str:
     headers = ("Spec", "Invariant", "Max Steps", "Duration (s)", "Exit Code", "Status")
     rows = [
@@ -606,7 +704,44 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="quint",
         help="Path or name of the quint executable.",
     )
+    parser.add_argument(
+        "--prefetch-apalache",
+        action="store_true",
+        help="Only download the Apalache distribution into the Quint home when selected specs need it.",
+    )
+    parser.add_argument(
+        "--prefetch-timeout-sec",
+        type=int,
+        default=300,
+        help="Timeout for the Apalache download run by --prefetch-apalache.",
+    )
     return parser.parse_args(argv)
+
+
+def run_prefetch(args: argparse.Namespace, has_selected_specs: bool) -> int:
+    result = prefetch_apalache(
+        apalache_version=args.apalache_version or None,
+        has_selected_specs=has_selected_specs,
+        quint_bin=args.quint_bin,
+        timeout_sec=args.prefetch_timeout_sec,
+    )
+    print(
+        f"quint-verify prefetch: apalache-version={args.apalache_version or '(unset)'} "
+        f"status={result.status} should-save={str(result.should_save).lower()}",
+        flush=True,
+    )
+    if result.status == "failed":
+        print(
+            "::warning::Apalache pre-fetch failed; the verify step will download it again.",
+            flush=True,
+        )
+    write_github_output(
+        {
+            "status": result.status,
+            "should-save": str(result.should_save).lower(),
+        }
+    )
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -640,6 +775,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"selected={len(selection.entries)}/{len(entries)} ({selection.reason})",
         flush=True,
     )
+
+    if args.prefetch_apalache:
+        return run_prefetch(args, has_selected_specs=bool(selection.entries))
 
     if not selection.entries:
         return 0

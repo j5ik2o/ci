@@ -1896,6 +1896,93 @@ describe("言語別カバレッジと scope 整合性の検査（issue #59・#28
       assert.match(problem, /Scala/);
     });
 
+    it("3c. report.coverage.languages の件数が負数・NaN・無限大・小数・非数値なら fail-closed で失敗する", () => {
+      const badCounts = [
+        { supported: -1, unsupported: 0 },
+        { supported: Number.NaN, unsupported: 0 },
+        { supported: Number.POSITIVE_INFINITY, unsupported: 0 },
+        { supported: 0.5, unsupported: 0 },
+        { supported: "1", unsupported: 0 },
+        { supported: 2, unsupported: -1 },
+        { supported: 2, unsupported: Number.NaN },
+        { supported: 2, unsupported: Number.NEGATIVE_INFINITY },
+        { supported: 2, unsupported: "0" },
+      ];
+      for (const counts of badCounts) {
+        const report = okReportBase({
+          coverage: {
+            supportedFiles: 10,
+            unsupportedFiles: 0,
+            dominantUnsupported: null,
+            languages: { TypeScript: { supported: 10, unsupported: 0 }, Rust: counts },
+          },
+        });
+        const problem = checkCoverage(report, { requiredLanguages: ["Rust"] });
+        assert.ok(problem !== null, `不正件数 ${JSON.stringify(counts)} が通過した`);
+        assert.match(problem, /Rust/);
+      }
+      const validReport = okReportBase({
+        coverage: {
+          supportedFiles: 12,
+          unsupportedFiles: 0,
+          dominantUnsupported: null,
+          languages: { TypeScript: { supported: 10, unsupported: 0 }, Rust: { supported: 2, unsupported: 0 } },
+        },
+      });
+      assert.equal(checkCoverage(validReport, { requiredLanguages: ["Rust"] }), null);
+    });
+
+    it("3d. 非 Scala の requiredLanguages / allowedDominantUnsupported でも前後空白を正規化して照合する", async () => {
+      const kotlinDominant = okReportBase({
+        coverage: { supportedFiles: 2, unsupportedFiles: 10, dominantUnsupported: "Kotlin", scoreable: false },
+      });
+      const dominantProblem = checkCoverage(kotlinDominant, { requiredLanguages: [" Kotlin "] });
+      assert.ok(dominantProblem !== null, "前後空白つき requiredLanguages が未解析言語を見逃した");
+      assert.match(dominantProblem, /要求言語 Kotlin が未解析です/);
+
+      const kotlinBreakdownFail = okReportBase({
+        coverage: {
+          supportedFiles: 1,
+          unsupportedFiles: 3,
+          dominantUnsupported: null,
+          languages: { TypeScript: { supported: 1, unsupported: 0 }, Kotlin: { supported: 0, unsupported: 3 } },
+        },
+      });
+      const breakdownProblem = checkCoverage(kotlinBreakdownFail, { requiredLanguages: [" Kotlin "] });
+      assert.ok(breakdownProblem !== null);
+      assert.match(breakdownProblem, /要求言語 Kotlin の解析が不足しています/);
+
+      const kotlinBreakdownOk = okReportBase({
+        coverage: {
+          supportedFiles: 2,
+          unsupportedFiles: 0,
+          dominantUnsupported: null,
+          languages: { Kotlin: { supported: 2, unsupported: 0 } },
+        },
+      });
+      assert.equal(checkCoverage(kotlinBreakdownOk, { requiredLanguages: [" Kotlin "] }), null);
+
+      assert.equal(checkCoverage(kotlinDominant, { allowedDominantUnsupported: [" Kotlin "] }), null);
+      const rustDominant = okReportBase({
+        coverage: { supportedFiles: 2, unsupportedFiles: 10, dominantUnsupported: "Rust", scoreable: false },
+      });
+      assert.ok(checkCoverage(rustDominant, { allowedDominantUnsupported: [" Kotlin "] }) !== null);
+
+      const failures = [];
+      const code = await runChecks({
+        readList: () => baseList({ coverage: { requiredLanguages: [" Kotlin "] } }),
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => ({ stdout: JSON.stringify(kotlinDominant), stderr: "", status: 0 }),
+        probeTool: () => true,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: () => {},
+        logFailure: (m) => failures.push(m),
+      });
+      assert.equal(code, 1);
+      assert.match(failures.join("\n"), /要求言語 Kotlin が未解析です/);
+    });
+
     it("4. maxUnsupportedRatio: 0.1 で比率 0.2 は失敗し、比率 0.05 は通る", () => {
       const failReport = okReportBase({
         coverage: { supportedFiles: 80, unsupportedFiles: 20, dominantUnsupported: null },

@@ -53,7 +53,7 @@ checker must not pass in that state:
    `skipped: true`, indistinguishable in the report from a stop caused by
    a missing tool. So when an engine is skipped, the checker itself probes
    whether each missing tool is actually absent (Node tools by resolution
-   from aislop's location, external tools such as `ruff` by attempting to
+   from aislop's location, external tools such as `ruff` and `pmd` by attempting to
    run them) and passes the skip only when every missing tool is both
    verified absent and listed in the caller's `missingToolsAllowed`.
    A skip with no recorded missing tool, an unallowed tool, or a tool
@@ -522,7 +522,7 @@ then continue under the deadlines they were given.)
 The bootstrap's fetch of the canonical files also has a 60 s timeout,
 capped by the whole-run budget remaining at that point, so a budget
 below 60 s still bounds the fetch phase (issue #25).
-The version probes for biome and ruff inside the checker have a 30 s
+The version probes for biome, ruff, and pmd inside the checker have a 30 s
 timeout; a probe that times out cannot prove a tool absent, so the
 engine is treated as stopped-without-verified-absence and fails.
 

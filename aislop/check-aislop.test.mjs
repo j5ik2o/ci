@@ -3368,3 +3368,126 @@ describe("受け入れ一覧の contextHash 位置アンカー（issue #53）", 
     );
   });
 });
+
+describe("lint エンジンの外部道具 pmd の未導入確認（issue #27）", () => {
+  const mkPmdReport = () => ({
+    schemaVersion: "1",
+    cliVersion: "0.20.1",
+    score: 100,
+    scoreable: true,
+    coverage: { supportedFiles: 20, unsupportedFiles: 228 },
+    engines: {
+      lint: {
+        issues: 0,
+        skipped: true,
+        skipReason: "missing tools: pmd",
+        missingTools: ["pmd"],
+      },
+    },
+    diagnostics: [],
+  });
+
+  const runPmdCheck = async ({ missingToolsAllowed, runVersion }) => {
+    const failures = [];
+    const successes = [];
+    const seenCommands = [];
+    const probeTool = createProbeTool({
+      resolve: () => "/resolved",
+      runVersion: (command) => {
+        seenCommands.push(command);
+        return runVersion(command);
+      },
+    });
+    const code = await runChecks({
+      readList: () => ({
+        engines: ["lint"],
+        missingToolsAllowed,
+        accepted: [],
+      }),
+      resolve: () => "/resolved",
+      runBiome: () => ({ status: 0 }),
+      runScan: () => ({
+        stdout: JSON.stringify(mkPmdReport()),
+        stderr: "",
+        status: 0,
+      }),
+      probeTool,
+      acceptedLabel: "scripts/aislop-accepted.json",
+      logSuccess: (m) => successes.push(m),
+      logFailure: (m) => failures.push(m),
+    });
+    return { code, failures, successes, seenCommands };
+  };
+
+  it("createProbeTool は pmd について ENOENT のときだけ未導入を確認し、導入済み・権限不足・異常終了は未導入と見なさない", () => {
+    const enoent = Object.assign(new Error("spawn pmd ENOENT"), { code: "ENOENT" });
+    const seen = [];
+    const absent = createProbeTool({
+      resolve: () => "/resolved",
+      runVersion: (command) => {
+        seen.push(command);
+        return { error: enoent, status: null };
+      },
+    });
+    assert.equal(absent("pmd"), true);
+    assert.deepEqual(seen, ["pmd"]);
+
+    const present = createProbeTool({
+      resolve: () => "/resolved",
+      runVersion: () => ({ status: 0 }),
+    });
+    assert.equal(present("pmd"), false);
+
+    const eacces = Object.assign(new Error("spawn pmd EACCES"), { code: "EACCES" });
+    const denied = createProbeTool({
+      resolve: () => "/resolved",
+      runVersion: () => ({ error: eacces, status: null }),
+    });
+    assert.equal(denied("pmd"), false);
+
+    const failing = createProbeTool({
+      resolve: () => "/resolved",
+      runVersion: () => ({ status: 1 }),
+    });
+    assert.equal(failing("pmd"), false);
+  });
+
+  it("missingToolsAllowed に pmd があり未導入（ENOENT）を確認できれば exit 0 で通る", async () => {
+    const enoent = Object.assign(new Error("spawn pmd ENOENT"), { code: "ENOENT" });
+    const { code, failures, successes, seenCommands } = await runPmdCheck({
+      missingToolsAllowed: { pmd: "PMD は未導入" },
+      runVersion: () => ({ error: enoent, status: null }),
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(seenCommands, ["pmd"]);
+    assert.deepEqual(failures, []);
+    assert.equal(successes.length, 1);
+  });
+
+  it("負の対照: missingToolsAllowed に pmd があっても導入済み（status 0）なら fail-closed で exit 1 になる", async () => {
+    const { code, failures, seenCommands } = await runPmdCheck({
+      missingToolsAllowed: { pmd: "PMD は未導入" },
+      runVersion: () => ({ status: 0 }),
+    });
+    assert.equal(code, 1);
+    assert.deepEqual(seenCommands, ["pmd"]);
+    assert.match(failures.join("\n"), /未導入を、検査側で確かめられませんでした/);
+  });
+
+  it("負の対照: pmd が非 0 終了または missingToolsAllowed 外なら fail-closed で exit 1 になる", async () => {
+    const nonZero = await runPmdCheck({
+      missingToolsAllowed: { pmd: "PMD は未導入" },
+      runVersion: () => ({ status: 1 }),
+    });
+    assert.equal(nonZero.code, 1);
+    assert.match(nonZero.failures.join("\n"), /未導入を、検査側で確かめられませんでした/);
+
+    const enoent = Object.assign(new Error("spawn pmd ENOENT"), { code: "ENOENT" });
+    const disallowed = await runPmdCheck({
+      missingToolsAllowed: {},
+      runVersion: () => ({ error: enoent, status: null }),
+    });
+    assert.equal(disallowed.code, 1);
+    assert.match(disallowed.failures.join("\n"), /欠落が許可されていません/);
+  });
+});

@@ -1847,6 +1847,18 @@ assert_ci46_case "36k' negative: Japanese ack as URL query value stays red" "10 
 assert_ci46_case "36k'' negative: fixed after non-ASCII URL path segment stays red" "10 11" \
   "Please fix the retry path." \
   $'#issuecomment-10 https://example.com/設計/fixed'
+assert_ci46_case "36l negative: mixed ASCII/Japanese URL path segment stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 https://example.com/status-確認しました'
+assert_ci46_case "36l' negative: mixed ASCII/Japanese URL query value stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 https://example.com/doc?note=abc確認しました'
+assert_ci46_case "36m negative: parenthesized Japanese text in Markdown link stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 [詳細](https://example.com/(確認しました))'
+assert_ci46_case "36m' negative: anchor URL with attached Japanese inside Markdown link stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 [詳細](https://github.com/j5ik2o/g2g/pull/27#issuecomment-10を確認しました)'
 
 # The guidance on red ("赤のときの案内"): for notices that repeat the same
 # text, paste each notice's URL (anchor) with a word on the same line. The

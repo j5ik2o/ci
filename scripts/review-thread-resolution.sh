@@ -647,16 +647,19 @@ def url_flags($s):
   | (blank_urls($s; url_body; url_tail) | explode) as $m
   | [ range(0; $o | length) as $i | $m[$i] == 32 and $o[$i] != 32 ];
 
-# 確認の語を読まない URL の位置の印。ASCII の印字できる文字（\x21〜\x7e）に加え、
-# URL の区切り（/ # ? & =）の前後にある非 ASCII のセグメント（2 段以上の括弧や
-# `https://example.com/not/ましたが/fixed`、`https://example.com/確認しました` など）を URL とみなす。
-# URL の末尾に空白なしで続く日本語の確認の語（例: `…#issuecomment-1001を確認しました`）は URL に含めず残す。
-def url_wide_body:
-  "(?:[\\x21-\\x7e]+|(?<=[/#?&=])[^\\s\\x00-\\x7f]+|[^\\s\\x00-\\x7f]+(?=[/#?&=]))+";
+# 確認の語を読まない URL の位置の印。通常の URL と Markdown リンク先 `](https://...)` は
+# 空白まで（\S+）すべて除外する。裸の GitHub コメント／レビュー／スレッドのアンカー URL の直後に
+# 空白なしで非 ASCII の文だけが続く場合（例: `https://github.com/o/r/pull/1#issuecomment-1001を確認しました`）
+# に限り、URL 部分だけを除外して直後の日本語の確認語を残す。
+def bare_anchor_url_re:
+  "(?i)(?<!\\()(?<u>https?://[^/\\s]+/[^\\s#]+#(?:issuecomment-[0-9]+|pullrequestreview-[0-9]+|discussion_r[0-9]+))(?=[^\\s\\x00-\\x7f]+(?:\\s|$))";
 
 def url_flags_wide($s):
   ($s | explode) as $o
-  | (blank_urls($s; url_wide_body; "") | explode) as $m
+  | ($s
+     | gsub(bare_anchor_url_re; .u | gsub("."; " "))
+     | blank_urls(.; "\\S+"; "")
+     | explode) as $m
   | [ range(0; $o | length) as $i | $m[$i] == 32 and $o[$i] != 32 ];
 
 def quote_text($c):

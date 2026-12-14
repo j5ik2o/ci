@@ -112,6 +112,21 @@ resolve_pr_number() {
   ' "$GITHUB_EVENT_PATH"
 }
 
+resolve_workflow_run_pr_numbers() {
+  if [[ -z "${GITHUB_EVENT_PATH:-}" || ! -f "$GITHUB_EVENT_PATH" ]]; then
+    return 0
+  fi
+
+  jq -r '
+    [ (.workflow_run.pull_requests? // [])[]
+      | select((.number? // null) != null)
+      | (.number | tostring)
+      | select(length > 0) ]
+    | reduce .[] as $n ([]; if index($n) == null then . + [$n] else . end)
+    | .[]
+  ' "$GITHUB_EVENT_PATH"
+}
+
 event_is_non_pr_issue_comment() {
   [[ "$EVENT_NAME" == "issue_comment" ]] || return 1
   [[ -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]] || return 1
@@ -1267,10 +1282,59 @@ run_single_pr() {
   return "$result"
 }
 
+run_workflow_run_prs() {
+  local pr_number
+  local overall=0
+  local result
+
+  for pr_number in "$@"; do
+    set +e
+    check_pr "$pr_number"
+    result=$?
+    set -e
+    if [[ "$result" -eq 1 ]]; then
+      overall=1
+    elif [[ "$result" -eq 2 ]]; then
+      if bool_is_true "$WAIT_FOR_OTHER_CHECKS"; then
+        echo "::notice::PR #$pr_number still has unresolved review state; published '$REQUIRED_CONTEXT' and keeping this refresh workflow successful."
+      else
+        overall=1
+      fi
+    elif [[ "$result" -ne 0 ]]; then
+      echo "::error::Unexpected result while refreshing PR #$pr_number: $result"
+      overall=1
+    fi
+  done
+
+  return "$overall"
+}
+
 ERROR_STATUS_SHA=""
 ERROR_STATUS_IS_FORK=0
 
 main() {
+  local explicit_pr_number="${PR_NUMBER:-}"
+  local pr_numbers=()
+
+  if [[ "$EVENT_NAME" == "workflow_run" && ( -z "$explicit_pr_number" || "$explicit_pr_number" == "null" ) ]]; then
+    mapfile -t pr_numbers < <(resolve_workflow_run_pr_numbers)
+    if [[ "${#pr_numbers[@]}" -eq 0 ]]; then
+      echo "Skipping workflow_run event without a same-repository PR."
+      return 0
+    fi
+    if [[ "${#pr_numbers[@]}" -eq 1 ]]; then
+      PR_NUMBER="${pr_numbers[0]}"
+      if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+        echo "::error::PR number must be numeric: $PR_NUMBER"
+        return 1
+      fi
+      run_single_pr
+      return $?
+    fi
+    run_workflow_run_prs "${pr_numbers[@]}"
+    return $?
+  fi
+
   PR_NUMBER="$(resolve_pr_number)"
 
   if [[ -z "$PR_NUMBER" || "$PR_NUMBER" == "null" ]]; then

@@ -76,8 +76,9 @@ type; all other runs are event refreshes.
 For branch protection, prefer requiring the synthetic status context
 `Check unresolved comments`. Event-driven refresh runs publish that context but
 do not fail the workflow job for unresolved review state. Do not require the
-`Refresh review-thread state` job: refresh runs for the same PR share one
-concurrency group, and a newer event cancels the older run. Cancellation
+`Refresh review-thread state` job: refresh runs for the same PR, `base_branch`,
+and `required_context` share one concurrency group, and a newer event cancels
+the older run. Cancellation
 never touches the status: the newest run publishes `success` or `failure`. If
 its evaluation fails after the PR head is known, for example on a GitHub API
 failure, it tries to publish `error`, so an earlier `success` on the same head
@@ -103,8 +104,11 @@ on:
     types: [completed]
 ```
 
-The shared workflow takes the PR number from `workflow_run.pull_requests` and
-skips `workflow_run` events that have no same-repository PR. GitHub leaves that
+The shared workflow evaluates every distinct PR in `workflow_run.pull_requests`
+and skips `workflow_run` events that have no same-repository PR. When
+`workflow_run.pull_requests` has more than one entry, the concurrency group
+falls back to `run-<run_id>` so concurrent multi-PR runs do not cancel each
+other. GitHub leaves that
 list empty for runs started by `issue_comment` and for fork PRs. For TAKT
 Review, `.github/workflows/takt-review.yml` refreshes `Check unresolved comments`
 directly at the end of the run using the resolved PR number (including `@takt`

@@ -29,12 +29,28 @@ fi
 args="$*"
 
 if [[ "$args" == *"graphql"* ]]; then
+  pr_num_arg=""
+  if [[ "$args" =~ -F[[:space:]]+number=([0-9]+) ]]; then
+    pr_num_arg="${BASH_REMATCH[1]}"
+  fi
   # An empty or whitespace-only body from a successful gh call.
   if [[ -n "${GH_EMPTY_FETCH:-}" && "$args" == *"${GH_EMPTY_FETCH}(first: 100"* ]]; then
     [[ "${GH_EMPTY_BODY:-empty}" == "blank" ]] && printf '  \n\n'
     exit 0
   fi
   if [[ "$args" == *"reviewThreads"* ]]; then
+    if [[ "${GH_MULTI_PR_MODE:-0}" == "1" && -n "$pr_num_arg" ]]; then
+      if [[ ",${GH_ERROR_PRS:-}," == *",${pr_num_arg},"* ]]; then
+        printf '{"errors":[{"message":"API error on PR %s"}]}\n' "$pr_num_arg"
+        exit 0
+      fi
+      if [[ ",${GH_UNRESOLVED_PRS:-}," == *",${pr_num_arg},"* ]]; then
+        printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"isResolved":false,"path":"a.sh","line":1,"comments":{"nodes":[{"url":"https://github.com/j5ik2o/g2g/pull/%s#discussion_r1","author":{"login":"human-reviewer"}}]}}]}}}}}\n' "$pr_num_arg"
+        exit 0
+      fi
+      printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}'
+      exit 0
+    fi
     second_page=0
     [[ "$args" == *"cursor=threads-2"* ]] && second_page=1
     case "${GH_THREADS:-none}" in
@@ -118,6 +134,22 @@ if [[ "$args" == *"graphql"* ]]; then
       printf '%s\n' '{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"url":"https://github.com/j5ik2o/g2g/pull/27#pullrequestreview-1","body":"**Devin Review** found 1 potential issue.\n\n<!-- devin-review-badge-begin -->","state":"COMMENTED","submittedAt":"2026-06-02T00:00:00Z","updatedAt":"2026-06-02T00:00:00Z","authorAssociation":"NONE","author":{"login":"devin-ai-integration"}},{"url":"https://github.com/j5ik2o/g2g/pull/27#pullrequestreview-2","body":"Another Review Bot found 1 potential issue.\n\n<!-- another-review-bot-summary -->","state":"COMMENTED","submittedAt":"2026-06-02T00:00:01Z","updatedAt":"2026-06-02T00:00:01Z","authorAssociation":"NONE","author":{"login":"another-review-bot"}},{"url":"https://github.com/j5ik2o/g2g/pull/27#pullrequestreview-4","body":"## Walkthrough\n\nAutomated summary.","state":"COMMENTED","submittedAt":"2026-06-02T00:00:03Z","updatedAt":"2026-06-02T00:00:03Z","authorAssociation":"NONE","author":{"login":"coderabbitai"}}]}}}}}'
     fi
   else
+    if [[ "${GH_MULTI_PR_MODE:-0}" == "1" && -n "$pr_num_arg" ]]; then
+      jq -n \
+        --arg author "${GH_PR_AUTHOR:-alice}" \
+        --arg author_type "${GH_PR_AUTHOR_TYPE:-User}" \
+        --arg repository "${GH_PR_REPO:-j5ik2o/g2g}" \
+        --arg head_sha "head-sha-${pr_num_arg}" \
+        --arg url "https://github.com/${GH_REPO_PATH:-j5ik2o/g2g}/pull/${pr_num_arg}" '
+        {data: {repository: {pullRequest: {
+          author: {__typename: $author_type, login: $author},
+          baseRefName: "main",
+          headRepository: {nameWithOwner: $repository},
+          headRefOid: $head_sha,
+          url: $url
+        }}}}'
+      exit 0
+    fi
     jq -n \
       --arg author "${GH_PR_AUTHOR:-alice}" \
       --arg author_type "${GH_PR_AUTHOR_TYPE:-User}" \
@@ -131,6 +163,11 @@ if [[ "$args" == *"graphql"* ]]; then
         url: $url
       }}}}'
   fi
+  exit 0
+fi
+
+if [[ "${GH_MULTI_PR_MODE:-0}" == "1" && "$args" =~ repos/[^/]+/[^/]+/pulls/([0-9]+) ]]; then
+  printf 'head-sha-%s\n' "${BASH_REMATCH[1]}"
   exit 0
 fi
 
@@ -369,6 +406,63 @@ TEST_PR_NUMBER="" TEST_EVENT_PATH="$tmpdir/workflow-run-push.json" run_script "w
 }
 if [[ -s "$tmpdir/calls.log" ]]; then
   echo "workflow_run events without a PR must not call the API." >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# issue #38 (S5): workflow_run events with multiple same-repository PRs must
+# evaluate every distinct PR in order, publish status for each, and never
+# skip later PRs or mask failures.
+# ---------------------------------------------------------------------------
+# Positive: 2 distinct same-repo PRs (with duplicate #10) evaluate both once and publish success for both.
+reset_logs
+printf '%s\n' '{"workflow_run":{"pull_requests":[{"number":10},{"number":20},{"number":10}]}}' > "$tmpdir/workflow-run-multi.json"
+GH_MULTI_PR_MODE=1 TEST_PR_NUMBER="" TEST_EVENT_PATH="$tmpdir/workflow-run-multi.json" run_script "workflow_run" "true" > "$tmpdir/out.log" 2>&1 || {
+  cat "$tmpdir/out.log" >&2
+  echo "workflow_run with multiple clean PRs must succeed." >&2
+  exit 1
+}
+if [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 2 ]] \
+  || ! grep -q '^head-sha-10 .*"state":"success"' "$tmpdir/status-payloads.log" \
+  || ! grep -q '^head-sha-20 .*"state":"success"' "$tmpdir/status-payloads.log"; then
+  cat "$tmpdir/out.log" "$tmpdir/status-payloads.log" >&2
+  echo "workflow_run with PRs #10 and #20 must publish success for both distinct PRs." >&2
+  exit 1
+fi
+
+# Negative control (mixed clean + unresolved, CI gate mode): both PRs evaluated, #10 success, #20 failure, exit 1.
+reset_logs
+GH_MULTI_PR_MODE=1 GH_UNRESOLVED_PRS="20" TEST_PR_NUMBER="" TEST_EVENT_PATH="$tmpdir/workflow-run-multi.json" run_script "workflow_run" "false" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+if [[ "$status" -ne 1 ]] \
+  || [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 2 ]] \
+  || ! grep -q '^head-sha-10 .*"state":"success"' "$tmpdir/status-payloads.log" \
+  || ! grep -q '^head-sha-20 .*"state":"failure"' "$tmpdir/status-payloads.log"; then
+  cat "$tmpdir/out.log" "$tmpdir/status-payloads.log" >&2
+  echo "workflow_run CI gate with clean #10 and unresolved #20 must publish both and exit 1 (exit $status)." >&2
+  exit 1
+fi
+
+# Negative control (mixed clean + unresolved, event refresh mode): both PRs evaluated, #10 success, #20 failure, exit 0.
+reset_logs
+GH_MULTI_PR_MODE=1 GH_UNRESOLVED_PRS="20" TEST_PR_NUMBER="" TEST_EVENT_PATH="$tmpdir/workflow-run-multi.json" run_script "workflow_run" "true" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+if [[ "$status" -ne 0 ]] \
+  || [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 2 ]] \
+  || ! grep -q '^head-sha-10 .*"state":"success"' "$tmpdir/status-payloads.log" \
+  || ! grep -q '^head-sha-20 .*"state":"failure"' "$tmpdir/status-payloads.log"; then
+  cat "$tmpdir/out.log" "$tmpdir/status-payloads.log" >&2
+  echo "workflow_run event refresh with clean #10 and unresolved #20 must publish both and exit 0 (exit $status)." >&2
+  exit 1
+fi
+
+# Negative control (error on #10, clean #20): error on #10 does not skip #20; #10 publishes error, #20 publishes success, exit 1.
+reset_logs
+GH_MULTI_PR_MODE=1 GH_ERROR_PRS="10" TEST_PR_NUMBER="" TEST_EVENT_PATH="$tmpdir/workflow-run-multi.json" run_script "workflow_run" "true" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+if [[ "$status" -ne 1 ]] \
+  || [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 2 ]] \
+  || ! grep -q '^head-sha-10 .*"state":"error"' "$tmpdir/status-payloads.log" \
+  || ! grep -q '^head-sha-20 .*"state":"success"' "$tmpdir/status-payloads.log"; then
+  cat "$tmpdir/out.log" "$tmpdir/status-payloads.log" >&2
+  echo "workflow_run with error on #10 and clean #20 must evaluate both, publish error/success, and exit 1 (exit $status)." >&2
   exit 1
 fi
 

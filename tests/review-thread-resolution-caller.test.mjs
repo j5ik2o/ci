@@ -295,3 +295,37 @@ describe("j5ik2o/ci review-thread-resolution caller workflow", () => {
     assert.equal(step.with?.["persist-credentials"], false, "checkout must disable credential persistence");
   });
 });
+
+describe("reusable review-thread-resolution.yml concurrency.group (issue #38)", () => {
+  it("includes inputs.required_context and inputs.base_branch so distinct callers do not cancel each other (S4)", () => {
+    const reusable = readReusableSpec();
+    const group = reusable.concurrency?.group;
+    assert.equal(typeof group, "string", "reusable workflow must define concurrency.group");
+    assert.match(
+      group,
+      /\binputs\.required_context\b/,
+      "concurrency.group must include inputs.required_context",
+    );
+    assert.match(
+      group,
+      /\binputs\.base_branch\b/,
+      "concurrency.group must include inputs.base_branch",
+    );
+  });
+
+  it("keys workflow_run on PR number only when pull_requests has length 1, falling back to run-<run_id> otherwise (S5)", () => {
+    const reusable = readReusableSpec();
+    const group = reusable.concurrency?.group;
+    assert.equal(typeof group, "string", "reusable workflow must define concurrency.group");
+    assert.match(
+      group,
+      /github\.event\.workflow_run\.pull_requests\[0\]\s*&&\s*!github\.event\.workflow_run\.pull_requests\[1\]\s*&&\s*github\.event\.workflow_run\.pull_requests\[0\]\.number/,
+      "concurrency.group must guard workflow_run.pull_requests[0].number with !github.event.workflow_run.pull_requests[1]",
+    );
+    assert.match(
+      group,
+      /format\('run-\{0\}',\s*github\.run_id\)/,
+      "concurrency.group must fall back to run-<run_id> for multi-PR or empty workflow_run events",
+    );
+  });
+});

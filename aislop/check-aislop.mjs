@@ -91,6 +91,7 @@ export const TOOL_SPECIFIERS = {
 /** Node の道具ではなく、実行ファイルの有無で未導入を確かめる道具。 */
 export const EXTERNAL_TOOL_COMMANDS = {
   ruff: "ruff",
+  pmd: "pmd",
 };
 
 /** aislop の利用統計と更新の確認（npm registry への問い合わせ）を止める。 */
@@ -105,7 +106,7 @@ export const AISLOP_ENV = {
  * 呼び出し側の期限（例：690秒）の内側に収まる順序にする。
  */
 export const SCAN_TIMEOUT_MS = 600_000;
-/** 道具の版確認（biome --version、ruff --version）の制限時間（ミリ秒）。 */
+/** 道具の版確認（biome --version、ruff --version、pmd --version）の制限時間（ミリ秒）。 */
 const PROBE_TIMEOUT_MS = 30_000;
 /**
  * プロセスツリーへ終了信号を送ってから、強制終了まで待つ猶予（ミリ秒）。

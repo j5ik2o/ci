@@ -431,8 +431,8 @@ export function validateCoverageConfig(coverageConfig) {
 function normalizeRequiredLanguages(coverageConfig) {
   return new Map(
     (coverageConfig?.requiredLanguages ?? []).map((language) => {
-      const lower = language.toLowerCase();
-      return [lower.trim() === "scala" ? "scala" : lower, language];
+      const trimmed = language.trim();
+      return [trimmed.toLowerCase(), trimmed];
     }),
   );
 }
@@ -597,8 +597,8 @@ export function checkCoverage(report, coverageConfig, requiredLanguages) {
     rawUnsupported >= 0;
   const dominant =
     typeof report?.coverage?.dominantUnsupported === "string" &&
-    report.coverage.dominantUnsupported.length > 0
-      ? report.coverage.dominantUnsupported
+    report.coverage.dominantUnsupported.trim().length > 0
+      ? report.coverage.dominantUnsupported.trim()
       : null;
 
   const languages = report?.coverage?.languages;
@@ -613,7 +613,7 @@ export function checkCoverage(report, coverageConfig, requiredLanguages) {
     if (hasLanguageBreakdown) {
       const langEntries = new Map(
         Object.entries(languages).map(([k, v]) => [
-          k.toLowerCase(),
+          k.trim().toLowerCase(),
           { name: k, counts: v },
         ]),
       );
@@ -623,10 +623,9 @@ export function checkCoverage(report, coverageConfig, requiredLanguages) {
         const langUnsupported = entry?.counts?.unsupported;
         if (
           !entry ||
-          typeof langSupported !== "number" ||
-          typeof langUnsupported !== "number" ||
-          langSupported === 0 ||
-          langUnsupported > 0
+          !Number.isInteger(langSupported) ||
+          langSupported <= 0 ||
+          langUnsupported !== 0
         ) {
           return `要求言語 ${original} の解析が不足しています（supported=${langSupported ?? "不明"}、unsupported=${langUnsupported ?? "不明"}）`;
         }
@@ -654,7 +653,7 @@ export function checkCoverage(report, coverageConfig, requiredLanguages) {
 
   if (coverageConfig.allowedDominantUnsupported !== undefined && dominant !== null) {
     const allowedLower = new Set(
-      coverageConfig.allowedDominantUnsupported.map((lang) => lang.toLowerCase()),
+      coverageConfig.allowedDominantUnsupported.map((lang) => lang.trim().toLowerCase()),
     );
     if (!allowedLower.has(dominant.toLowerCase())) {
       return `dominantUnsupported (${dominant}) は allowedDominantUnsupported (${coverageConfig.allowedDominantUnsupported.join(", ")}) で許可されていません（supportedFiles=${count}、unsupportedFiles=${hasValidUnsupported ? rawUnsupported : "unknown"}）`;

@@ -105,16 +105,16 @@ exit 1. See the language-reporting limit below.
 
 - `requiredLanguages`: fails when `coverage.unsupportedFiles` is missing or
   non-numeric, when `dominantUnsupported` matches a required language
-  (case-insensitive), when `report.coverage.languages` shows
-  `supported === 0` or `unsupported > 0` for a required language, or (when
+  (case-insensitive, surrounding whitespace ignored), when
+  `report.coverage.languages` does not report a positive integer `supported`
+  and `unsupported === 0` for a required language, or (when
   `languages` is absent, as in aislop 0.20.1 / 0.22.2) when
   `unsupportedFiles / (supportedFiles + unsupportedFiles)` exceeds
   `maxUnsupportedRatio` (default `0` in this fallback). Without language
   counts, a pass does not establish that a required language is present or
   was analyzed. For example, a report with only other languages and
   `unsupportedFiles: 0` can pass for languages other than Scala.
-- If `requiredLanguages` includes Scala (case and surrounding whitespace
-  are ignored for Scala), the checker also requires completion of the
+- If `requiredLanguages` includes Scala, the checker also requires completion of the
   applicable Scala-specific `ai-slop` rules on at least one selected,
   non-generated `.scala` or `.sc` file. A Spec alone qualifies when its
   applicable rules complete. A Scala read failure or a rejected task in
@@ -138,7 +138,7 @@ exit 1. See the language-reporting limit below.
   `unsupportedFiles` is missing or the overall ratio exceeds the limit,
   including when the report contains language counts.
 - `allowedDominantUnsupported`: fails when `dominantUnsupported` is non-null
-  and not in the list (case-insensitive).
+  and not in the list (case-insensitive, surrounding whitespace ignored).
 - **Specification limit (aislop 0.22.2)**: `aislop` counts every extension in
   `SOURCE_EXTENSIONS` (including `.scala`, `.sc`, `.java`, `.go`, `.rs`,
   `.rb`, `.cs`, `.c`/`.cpp`) in `supportedFiles`, and only reports

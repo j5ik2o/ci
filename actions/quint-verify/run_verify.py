@@ -531,7 +531,9 @@ def run_single_spec(
     exit_code = 1
 
     with tempfile.TemporaryDirectory(prefix="quint-verify-") as tmpdir:
-        proc = subprocess.Popen(cmd, cwd=tmpdir, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd, cwd=tmpdir, env=quint_child_env(), start_new_session=True
+        )
         try:
             exit_code = proc.wait(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
@@ -565,8 +567,17 @@ def run_single_spec(
 def quint_home() -> Path:
     override = os.environ.get("QUINT_HOME")
     if override:
-        return Path(override)
+        return Path(override).expanduser().resolve()
     return Path.home() / ".quint"
+
+
+def quint_child_env() -> dict[str, str]:
+    # Quint resolves a relative QUINT_HOME against its own cwd, which is a
+    # temporary directory removed after each run.
+    env = dict(os.environ)
+    if env.get("QUINT_HOME"):
+        env["QUINT_HOME"] = str(quint_home())
+    return env
 
 
 def apalache_dist_dir(apalache_version: str) -> Path:

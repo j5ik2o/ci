@@ -677,6 +677,40 @@ class TestApalachePrefetch(unittest.TestCase):
         )
         self.assertFalse(self.dist_root.parent.exists())
 
+    def test_relative_quint_home_is_shared_by_prefetch_and_verify(self) -> None:
+        previous_cwd = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, previous_cwd)
+        os.environ["QUINT_HOME"] = "relative-quint-home"
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        prefetch = run_verify.prefetch_apalache(
+            apalache_version=APALACHE_VERSION,
+            has_selected_specs=True,
+            quint_bin=str(fake_quint),
+        )
+        verify = run_verify.run_single_spec(
+            entry=self.entry,
+            working_dir=self.specs,
+            mode="pr",
+            quint_bin=str(fake_quint),
+            apalache_version=APALACHE_VERSION,
+        )
+
+        self.assertEqual(prefetch, run_verify.PrefetchResult("downloaded"))
+        self.assertEqual(verify.exit_code, 0)
+        self.assertEqual(_download_count(self.work), 1)
+        self.assertTrue(
+            (
+                self.work
+                / "relative-quint-home"
+                / f"apalache-dist-{APALACHE_VERSION}"
+                / "apalache"
+                / "lib"
+                / "apalache.jar"
+            ).is_file()
+        )
+
     def test_prefetch_skips_without_apalache_version(self) -> None:
         fake_quint = _write_fake_quint(self.work, download_sec=0)
 
@@ -759,15 +793,29 @@ class TestActionDefinition(unittest.TestCase):
         self.text = (ACTION_DIR / "action.yml").read_text(encoding="utf-8")
         self.steps = _parse_action_steps(self.text)
 
-    def _index(self, predicate_key: str, value: str) -> int:
-        matches = [i for i, s in enumerate(self.steps) if s.get(predicate_key) == value]
-        self.assertEqual(len(matches), 1, f"expected one step with {predicate_key}={value}")
+    def _indexes(self, key: str, value: str) -> list[int]:
+        return [i for i, s in enumerate(self.steps) if s.get(key) == value]
+
+    def _index(self, key: str, value: str) -> int:
+        matches = self._indexes(key, value)
+        self.assertEqual(len(matches), 1, f"expected one step with {key}={value}")
+        return matches[0]
+
+    def _save_guarded_by(self, prefetch_condition: str) -> int:
+        matches = [
+            i
+            for i in self._indexes("uses", "actions/cache/save@v4")
+            if self.steps[i].get("if")
+            == f"steps.quint-cache.outputs.cache-hit != 'true' && {prefetch_condition}"
+        ]
+        self.assertEqual(len(matches), 1, f"expected one save guarded by {prefetch_condition}")
+        self.assertEqual(self.steps[matches[0]].get("continue-on-error"), "true")
         return matches[0]
 
     def test_cache_is_saved_after_prefetch_and_before_verify(self) -> None:
         restore = self._index("uses", "actions/cache/restore@v4")
         prefetch = self._index("id", "prefetch")
-        save = self._index("uses", "actions/cache/save@v4")
+        save = self._save_guarded_by("steps.prefetch.outputs.should-save == 'true'")
         verify = self._index("name", "Run Quint verify")
 
         self.assertLess(restore, prefetch)
@@ -777,15 +825,14 @@ class TestActionDefinition(unittest.TestCase):
         self.assertIn("--prefetch-apalache", self.text)
         self.assertNotIn("actions/cache@", self.text)
 
-    def test_cache_save_is_guarded_and_never_fails_the_job(self) -> None:
-        save = self.steps[self._index("uses", "actions/cache/save@v4")]
-
-        self.assertEqual(
-            save.get("if"),
-            "steps.quint-cache.outputs.cache-hit != 'true' && "
-            "steps.prefetch.outputs.should-save == 'true'",
+    def test_cache_without_apalache_version_is_saved_after_verify(self) -> None:
+        verify = self._index("name", "Run Quint verify")
+        save = self._save_guarded_by(
+            "steps.prefetch.outputs.status == 'skipped-no-version'"
         )
-        self.assertEqual(save.get("continue-on-error"), "true")
+
+        self.assertLess(verify, save)
+        self.assertEqual(len(self._indexes("uses", "actions/cache/save@v4")), 2)
 
     def test_original_inputs_keep_their_defaults(self) -> None:
         defaults = _parse_action_input_defaults(self.text)

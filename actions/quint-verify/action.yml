@@ -104,3 +104,13 @@ runs:
           --base-ref "$QUINT_VERIFY_BASE_REF" \
           --apalache-version "$QUINT_VERIFY_APALACHE_VERSION" \
           --working-directory "$QUINT_VERIFY_WORKING_DIRECTORY"
+
+    # Without an apalache-version the prefetch is skipped and verify downloads
+    # Quint's default Apalache, so save the cache after a successful verify.
+    - name: Save Quint default Apalache distribution cache
+      if: steps.quint-cache.outputs.cache-hit != 'true' && steps.prefetch.outputs.status == 'skipped-no-version'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.quint
+        key: quint-apalache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.quint-version }}-${{ inputs.apalache-version }}

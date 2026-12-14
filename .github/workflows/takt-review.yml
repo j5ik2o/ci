@@ -48,14 +48,24 @@ on:
         required: false
         type: string
         default: v1
+      refresh_review_thread_status:
+        description: Re-evaluate review-thread resolution and publish the commit status after TAKT Review finishes.
+        required: false
+        type: string
+        default: "true"
+      base_branch:
+        description: Base branch evaluated by the post-review review-thread refresh.
+        required: false
+        type: string
+        default: main
+      required_context:
+        description: Commit status context published by the post-review review-thread refresh.
+        required: false
+        type: string
+        default: Check unresolved comments
     secrets:
       ANTHROPIC_API_KEY:
         required: true
-
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
 
 concurrency:
   group: takt-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || github.run_id }}
@@ -176,6 +186,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout shared CI actions
+        id: shared_ci
         if: steps.pr.outputs.reviewable == 'true'
         uses: actions/checkout@v6
         with:
@@ -198,4 +209,25 @@ jobs:
           non_blocking: ${{ inputs.non_blocking }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Refresh review-thread status
+        if: >-
+          always() &&
+          !cancelled() &&
+          inputs.refresh_review_thread_status != 'false' &&
+          steps.pr.outputs.reviewable == 'true' &&
+          steps.pr.outputs.number != '' &&
+          steps.shared_ci.outcome == 'success'
+        uses: ./.shared-ci/actions/review-thread-resolution
+        with:
+          repository: ${{ github.repository }}
+          pr_number: ${{ steps.pr.outputs.number }}
+          base_branch: ${{ inputs.base_branch }}
+          required_context: ${{ inputs.required_context }}
+          wait_for_other_checks: "true"
+          publish_status: "true"
+          allow_missing_status_permission: "true"
+        env:
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}

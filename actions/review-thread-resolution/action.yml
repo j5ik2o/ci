@@ -29,6 +29,10 @@ inputs:
     description: Skip synthetic commit status publication for Dependabot PR authors.
     required: false
     default: "true"
+  allow_missing_status_permission:
+    description: Warn and skip status publication instead of failing when GitHub returns HTTP 403 on a same-repository PR.
+    required: false
+    default: "false"
   ignored_auto_report_patterns:
     description: Newline-separated literal substrings for top-level bot report comments or review summaries that should not require acknowledgement.
     required: false
@@ -80,6 +84,7 @@ runs:
         WAIT_FOR_OTHER_CHECKS: ${{ inputs.wait_for_other_checks }}
         PUBLISH_STATUS: ${{ inputs.publish_status }}
         SKIP_STATUS_FOR_DEPENDABOT: ${{ inputs.skip_status_for_dependabot }}
+        ALLOW_MISSING_STATUS_PERMISSION: ${{ inputs.allow_missing_status_permission }}
         IGNORED_AUTO_REPORT_PATTERNS: ${{ inputs.ignored_auto_report_patterns }}
         EXTRA_IGNORED_AUTO_REPORT_PATTERNS: ${{ inputs.extra_ignored_auto_report_patterns }}
         IGNORED_AUTO_REPORT_AUTHOR_PATTERNS: ${{ inputs.ignored_auto_report_author_patterns }}

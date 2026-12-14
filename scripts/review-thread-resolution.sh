@@ -10,6 +10,7 @@ REQUIRED_CONTEXT="${REQUIRED_CONTEXT:-Check unresolved comments}"
 WAIT_FOR_OTHER_CHECKS="${WAIT_FOR_OTHER_CHECKS:-1}"
 PUBLISH_STATUS="${PUBLISH_STATUS:-1}"
 SKIP_STATUS_FOR_DEPENDABOT="${SKIP_STATUS_FOR_DEPENDABOT:-1}"
+ALLOW_MISSING_STATUS_PERMISSION="${ALLOW_MISSING_STATUS_PERMISSION:-0}"
 EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
 PR_NUMBER="${PR_NUMBER:-}"
 RUN_URL="${RUN_URL:-${GITHUB_SERVER_URL:-https://github.com}/${REPOSITORY}/actions/runs/${GITHUB_RUN_ID:-}}"
@@ -37,6 +38,10 @@ esac
 case "$SKIP_STATUS_FOR_DEPENDABOT" in
   false|False|FALSE) SKIP_STATUS_FOR_DEPENDABOT=0 ;;
   *) SKIP_STATUS_FOR_DEPENDABOT=1 ;;
+esac
+case "$ALLOW_MISSING_STATUS_PERMISSION" in
+  true|True|TRUE|1|yes|YES) ALLOW_MISSING_STATUS_PERMISSION=1 ;;
+  *) ALLOW_MISSING_STATUS_PERMISSION=0 ;;
 esac
 
 if [[ -z "$REPOSITORY" || "$REPOSITORY" != */* ]]; then
@@ -188,8 +193,12 @@ publish_status() {
       --input - \
       2> "$error_file" <<< "$payload"
   )"; then
-    if [[ "$is_fork_pr" -eq 1 ]] && grep -Eqi 'HTTP 403|Resource not accessible by integration' "$error_file"; then
-      echo "::warning::Skipping synthetic commit status for fork PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403)."
+    if { [[ "$is_fork_pr" -eq 1 ]] || bool_is_true "$ALLOW_MISSING_STATUS_PERMISSION"; } && grep -Eqi 'HTTP 403|Resource not accessible by integration' "$error_file"; then
+      if [[ "$is_fork_pr" -eq 1 ]]; then
+        echo "::warning::Skipping synthetic commit status for fork PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403)."
+      else
+        echo "::warning::Skipping synthetic commit status '$REQUIRED_CONTEXT' for PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403). Grant 'statuses: write' to the calling workflow to publish this status."
+      fi
       return 0
     fi
     echo "::error::Failed to publish commit status via GitHub API."
@@ -208,8 +217,12 @@ publish_status() {
   fi
 
   if jq -e '.message? // empty' <<< "$response" >/dev/null; then
-    if [[ "$is_fork_pr" -eq 1 ]] && jq -r '.message // ""' <<< "$response" | grep -qi 'Resource not accessible by integration'; then
-      echo "::warning::Skipping synthetic commit status for fork PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403)."
+    if { [[ "$is_fork_pr" -eq 1 ]] || bool_is_true "$ALLOW_MISSING_STATUS_PERMISSION"; } && jq -r '.message // ""' <<< "$response" | grep -qi 'Resource not accessible by integration'; then
+      if [[ "$is_fork_pr" -eq 1 ]]; then
+        echo "::warning::Skipping synthetic commit status for fork PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403)."
+      else
+        echo "::warning::Skipping synthetic commit status '$REQUIRED_CONTEXT' for PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403). Grant 'statuses: write' to the calling workflow to publish this status."
+      fi
       return 0
     fi
     echo "::error::GitHub API returned an error message while publishing commit status."

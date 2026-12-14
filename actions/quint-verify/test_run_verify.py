@@ -593,7 +593,7 @@ class TestApalachePrefetch(unittest.TestCase):
         )
 
         self.assertTrue(result.timed_out)
-        self.assertFalse(run_verify.is_apalache_present(APALACHE_VERSION))
+        self.assertFalse((self.dist_root / "lib" / "apalache.jar").exists())
 
     def test_prefetch_moves_download_outside_spec_timeout(self) -> None:
         fake_quint = _write_fake_quint(self.work, download_sec=1.2)

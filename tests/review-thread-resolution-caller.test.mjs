@@ -275,4 +275,23 @@ describe("j5ik2o/ci review-thread-resolution caller workflow", () => {
       "ci_ref must be pinned to a v2+ release tag or a 40-hex commit SHA (never v1, main, or an untrusted PR ref)",
     );
   });
+
+  it("never checks out caller or fork PR code in the reusable workflow", () => {
+    const reusable = readReusableSpec();
+    const jobs = reusable.jobs ?? {};
+    const checkoutSteps = [];
+    for (const [jobName, job] of Object.entries(jobs)) {
+      const steps = Array.isArray(job?.steps) ? job.steps : [];
+      for (const step of steps) {
+        if (typeof step?.uses === "string" && step.uses.startsWith("actions/checkout@")) {
+          checkoutSteps.push({ jobName, step });
+        }
+      }
+    }
+    assert.equal(checkoutSteps.length, 1, "reusable workflow should only check out shared CI scripts once");
+    const { step } = checkoutSteps[0];
+    assert.equal(step.with?.repository, "j5ik2o/ci", "checkout must target j5ik2o/ci only, never caller or fork repos");
+    assert.equal(step.with?.ref, "${{ inputs.ci_ref }}", "checkout ref must use inputs.ci_ref, never PR head refs");
+    assert.equal(step.with?.["persist-credentials"], false, "checkout must disable credential persistence");
+  });
 });

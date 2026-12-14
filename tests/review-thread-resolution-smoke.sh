@@ -161,6 +161,10 @@ if [[ "$args" == *"repos/${GH_REPO_PATH:-j5ik2o/g2g}/statuses/head-sha"* ]]; the
   printf '%s ' "${args##*statuses/}" | cut -d' ' -f1 | tr -d '\n' >> "$GH_STATUS_PAYLOAD_LOG"
   printf ' ' >> "$GH_STATUS_PAYLOAD_LOG"
   jq -c '.' >> "$GH_STATUS_PAYLOAD_LOG"
+  if [[ "${GH_STATUS_HTTP_403:-0}" == "1" ]]; then
+    echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+    exit 1
+  fi
   printf '%s\n' '{"state":"success"}'
   exit 0
 fi
@@ -365,6 +369,122 @@ TEST_PR_NUMBER="" TEST_EVENT_PATH="$tmpdir/workflow-run-push.json" run_script "w
 }
 if [[ -s "$tmpdir/calls.log" ]]; then
   echo "workflow_run events without a PR must not call the API." >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# issue #40: fork PR synthetic commit status publication by event permission.
+# Base-repository events (workflow_dispatch, workflow_run, issue_comment,
+# schedule, pull_request_target) hold statuses:write without checking out fork
+# code and must publish the commit status for fork PR heads. Read-only fork PR
+# events (pull_request, pull_request_review, pull_request_review_comment) must
+# skip synthetic commit status publication safely.
+# ---------------------------------------------------------------------------
+for event in workflow_dispatch workflow_run issue_comment schedule pull_request_target; do
+  reset_logs
+  GH_PR_REPO="external-user/g2g" run_script "$event" "true" > "$tmpdir/out.log" 2>&1 || {
+    cat "$tmpdir/out.log" >&2
+    echo "fork PR on base-permission event '$event' (clean) must succeed." >&2
+    exit 1
+  }
+  if [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 1 ]] \
+    || ! grep -q '^head-sha ' "$tmpdir/status-payloads.log" \
+    || ! grep -q '"state":"success"' "$tmpdir/status-payloads.log" \
+    || ! grep -q '"context":"Check unresolved comments"' "$tmpdir/status-payloads.log" \
+    || ! grep -Fxq "evaluation=clear" "$tmpdir/outputs" \
+    || ! grep -Fxq "evaluated-head=head-sha" "$tmpdir/outputs"; then
+    cat "$tmpdir/out.log" "$tmpdir/outputs" "$tmpdir/status-payloads.log" >&2
+    echo "fork PR on base-permission event '$event' (clean) must publish success on fork head SHA." >&2
+    exit 1
+  fi
+
+  reset_logs
+  GH_PR_REPO="external-user/g2g" GH_THREADS="unresolved" run_script "$event" "true" > "$tmpdir/out.log" 2>&1 || {
+    cat "$tmpdir/out.log" >&2
+    echo "fork PR on base-permission event '$event' (unresolved refresh) must keep job successful." >&2
+    exit 1
+  }
+  if [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 1 ]] \
+    || ! grep -q '^head-sha ' "$tmpdir/status-payloads.log" \
+    || ! grep -q '"state":"failure"' "$tmpdir/status-payloads.log" \
+    || ! grep -Fxq "evaluation=blocked" "$tmpdir/outputs" \
+    || ! grep -Fxq "evaluated-head=head-sha" "$tmpdir/outputs"; then
+    cat "$tmpdir/out.log" "$tmpdir/outputs" "$tmpdir/status-payloads.log" >&2
+    echo "fork PR on base-permission event '$event' (unresolved) must publish failure on fork head SHA." >&2
+    exit 1
+  fi
+done
+
+for event in pull_request pull_request_review pull_request_review_comment; do
+  reset_logs
+  GH_PR_REPO="external-user/g2g" run_script "$event" "true" > "$tmpdir/out.log" 2>&1 || {
+    cat "$tmpdir/out.log" >&2
+    echo "fork PR on read-only event '$event' (clean) must succeed safely." >&2
+    exit 1
+  }
+  if [[ -s "$tmpdir/status-payloads.log" ]] \
+    || ! grep -q 'Skipping synthetic commit status for fork PR head' "$tmpdir/out.log" \
+    || ! grep -Fxq "evaluation=clear" "$tmpdir/outputs" \
+    || ! grep -Fxq "evaluated-head=head-sha" "$tmpdir/outputs"; then
+    cat "$tmpdir/out.log" "$tmpdir/outputs" "$tmpdir/status-payloads.log" >&2
+    echo "fork PR on read-only event '$event' (clean) must skip synthetic commit status." >&2
+    exit 1
+  fi
+
+  reset_logs
+  GH_PR_REPO="external-user/g2g" GH_THREADS="unresolved" run_script "$event" "true" > "$tmpdir/out.log" 2>&1 || {
+    cat "$tmpdir/out.log" >&2
+    echo "fork PR on read-only event '$event' (unresolved refresh) must keep job successful." >&2
+    exit 1
+  }
+  if [[ -s "$tmpdir/status-payloads.log" ]] \
+    || ! grep -Fxq "evaluation=blocked" "$tmpdir/outputs" \
+    || ! grep -Fxq "evaluated-head=head-sha" "$tmpdir/outputs"; then
+    cat "$tmpdir/out.log" "$tmpdir/outputs" "$tmpdir/status-payloads.log" >&2
+    echo "fork PR on read-only event '$event' (unresolved) must skip synthetic commit status." >&2
+    exit 1
+  fi
+done
+
+# Fork PR evaluation error on a base-permission event publishes error status;
+# on a read-only event it does not attempt status publication.
+reset_logs
+GH_PR_REPO="external-user/g2g" GH_FAIL_COMMENTS=1 run_script "workflow_dispatch" "true" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+if [[ "$status" -ne 1 ]] \
+  || [[ "$(wc -l < "$tmpdir/status-payloads.log")" -ne 1 ]] \
+  || ! grep -q '"state":"error"' "$tmpdir/status-payloads.log"; then
+  cat "$tmpdir/out.log" "$tmpdir/status-payloads.log" >&2
+  echo "fork PR evaluation error on workflow_dispatch must fail and publish error status (exit $status)." >&2
+  exit 1
+fi
+
+reset_logs
+GH_PR_REPO="external-user/g2g" GH_FAIL_COMMENTS=1 run_script "pull_request" "true" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+if [[ "$status" -ne 1 ]] || [[ -s "$tmpdir/status-payloads.log" ]]; then
+  cat "$tmpdir/out.log" "$tmpdir/status-payloads.log" >&2
+  echo "fork PR evaluation error on pull_request must fail without publishing status (exit $status)." >&2
+  exit 1
+fi
+
+# HTTP 403 on status write for a fork PR fails safe with a clear warning;
+# for a same-repository PR it must still fail the run.
+reset_logs
+GH_PR_REPO="external-user/g2g" GH_STATUS_HTTP_403=1 run_script "workflow_dispatch" "true" > "$tmpdir/out.log" 2>&1 || {
+  cat "$tmpdir/out.log" >&2
+  echo "fork PR HTTP 403 on status write must skip safely instead of crashing." >&2
+  exit 1
+}
+if ! grep -q '::warning::.*403' "$tmpdir/out.log"; then
+  cat "$tmpdir/out.log" >&2
+  echo "fork PR HTTP 403 on status write must emit a clear warning." >&2
+  exit 1
+fi
+
+reset_logs
+GH_STATUS_HTTP_403=1 run_script "workflow_dispatch" "true" > "$tmpdir/out.log" 2>&1 && status=0 || status=$?
+if [[ "$status" -ne 1 ]]; then
+  cat "$tmpdir/out.log" >&2
+  echo "same-repo PR HTTP 403 on status write must still fail (exit $status)." >&2
   exit 1
 fi
 

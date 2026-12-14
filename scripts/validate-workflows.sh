@@ -21,6 +21,6 @@ done < <(find scripts actions tests -name '*.sh' | sort)
 
 node --test --test-reporter=spec actions/takt-review-wrapper/default/*.test.mjs
 node --test --test-reporter=spec aislop/check-aislop.test.mjs aislop/bootstrap.test.mjs aislop/verify-bootstrap.test.mjs
-node --test --test-reporter=spec tests/review-thread-resolution-caller.test.mjs
+node --test --test-reporter=spec tests/review-thread-resolution-caller.test.mjs tests/takt-review.test.mjs
 
 echo "Workflow and shell validation passed."

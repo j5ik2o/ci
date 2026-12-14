@@ -105,9 +105,12 @@ on:
 
 The shared workflow takes the PR number from `workflow_run.pull_requests` and
 skips `workflow_run` events that have no same-repository PR. GitHub leaves that
-list empty for runs started by `issue_comment` (for example an `@takt` comment)
-and for fork PRs, so those runs still rely on a later event or a manual
-`workflow_dispatch` refresh.
+list empty for runs started by `issue_comment` and for fork PRs. For TAKT
+Review, `.github/workflows/takt-review.yml` refreshes `Check unresolved comments`
+directly at the end of the run using the resolved PR number (including `@takt`
+`issue_comment` runs) when the caller grants `statuses: write`; other
+`issue_comment`-triggered workflows and fork PR `workflow_run` events still rely
+on a later event or a manual `workflow_dispatch` refresh.
 
 ### Fork pull requests
 
@@ -189,9 +192,18 @@ the action exits with an error.
 ## TAKT Review
 
 The caller repository keeps the trigger policy. The shared workflow resolves and
-checks out same-repository, non-draft, non-Renovate PRs, then runs the bundled
-default TAKT wrapper script. Set `wrapper_script` only when a caller repository
-needs a custom wrapper.
+checks out same-repository, non-draft, non-Renovate PRs, runs the bundled
+default TAKT wrapper script, and then refreshes `Check unresolved comments` for
+the resolved PR number (including `@takt` `issue_comment` runs, where
+`GITHUB_TOKEN` comments do not trigger review webhooks and `workflow_run` has no
+PR association). Set `wrapper_script` only when a caller repository needs a
+custom wrapper.
+
+Grant `statuses: write` on the calling job so the post-review refresh can
+publish `Check unresolved comments`. For backwards compatibility, `takt-review.yml`
+inherits the caller's permissions and logs a warning instead of failing when
+`statuses: write` is absent. Set `refresh_review_thread_status: "false"` to opt
+out of the post-review refresh.
 
 ```yaml
 name: TAKT Review
@@ -209,6 +221,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      statuses: write
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     with:

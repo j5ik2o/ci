@@ -78,9 +78,12 @@ permissions:
   pull-requests: read
   statuses: write
 
-# One run per PR and mode. The PR number follows resolve_pr_number in the
-# script: an explicit pr_number (not empty, not "null") wins over the event's
-# PR. Event-driven refreshes cancel the older run. Cancellation never touches
+# One run per PR, mode, base_branch, and required_context. The PR number
+# follows resolve_pr_number in the script: an explicit pr_number (not empty,
+# not "null") wins over the event's PR. For workflow_run, only single-PR
+# payloads key on the PR number; multi-PR or empty payloads fall back to
+# run-<run_id> so concurrent multi-PR runs never cancel each other.
+# Event-driven refreshes cancel the older run. Cancellation never touches
 # the commit status: nothing newer cancels the newest run, and that run
 # publishes success or failure, or error when the evaluation fails after the
 # PR head is known (for example a GitHub API failure). CI gate runs queue
@@ -89,12 +92,14 @@ permissions:
 # queued group; non-PR issue comments get their own group and exit early.
 concurrency:
   group: >-
-    ${{ format('review-thread-resolution-{0}-{1}',
+    ${{ format('review-thread-resolution-{0}-{1}-{2}-{3}',
       inputs.wait_for_other_checks == 'false' && 'ci' || 'event',
+      inputs.base_branch,
+      inputs.required_context,
       (inputs.pr_number != '' && inputs.pr_number != 'null' && inputs.pr_number)
         || github.event.pull_request.number
         || (github.event.issue.pull_request && github.event.issue.number)
-        || github.event.workflow_run.pull_requests[0].number
+        || (github.event.workflow_run.pull_requests[0] && !github.event.workflow_run.pull_requests[1] && github.event.workflow_run.pull_requests[0].number)
         || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'refresh-all')
         || format('run-{0}', github.run_id)) }}
   cancel-in-progress: ${{ inputs.wait_for_other_checks != 'false' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && (inputs.pr_number == '' || inputs.pr_number == 'null')) }}

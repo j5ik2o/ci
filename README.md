@@ -273,6 +273,12 @@ and `@informalsystems/quint`, caches `~/.quint` per OS, architecture, Quint
 version, and Apalache version, and executes specs serially inside temporary
 directories with dynamic ports and process-group cleanup.
 
+Before any spec runs, the action downloads the Apalache distribution in its own
+step with a 300s timeout, so the download never counts against a spec's
+`timeout_sec`. It skips the download when no spec is selected or when the
+distribution is already under `~/.quint`. The action then saves the cache right
+away, so a spec that fails or times out afterwards cannot prevent the save.
+
 ```yaml
 name: Quint Verify
 

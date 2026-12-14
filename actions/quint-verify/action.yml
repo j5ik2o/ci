@@ -54,8 +54,37 @@ runs:
         fi
         npm install -g "@informalsystems/quint@${QUINT_VERSION}"
 
-    - name: Cache Quint Apalache distribution
-      uses: actions/cache@v4
+    - name: Restore Quint Apalache distribution cache
+      id: quint-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.quint
+        key: quint-apalache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.quint-version }}-${{ inputs.apalache-version }}
+
+    # Download Apalache here, outside the per-spec timeout, and save the cache
+    # before verification so a failing or timed-out spec cannot skip the save.
+    - name: Pre-fetch Apalache distribution
+      id: prefetch
+      shell: bash
+      env:
+        QUINT_VERIFY_MANIFEST: ${{ inputs.manifest }}
+        QUINT_VERIFY_MODE: ${{ inputs.mode }}
+        QUINT_VERIFY_BASE_REF: ${{ inputs.base-ref }}
+        QUINT_VERIFY_APALACHE_VERSION: ${{ inputs.apalache-version }}
+        QUINT_VERIFY_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/run_verify.py" \
+          --prefetch-apalache \
+          --manifest "$QUINT_VERIFY_MANIFEST" \
+          --mode "$QUINT_VERIFY_MODE" \
+          --base-ref "$QUINT_VERIFY_BASE_REF" \
+          --apalache-version "$QUINT_VERIFY_APALACHE_VERSION" \
+          --working-directory "$QUINT_VERIFY_WORKING_DIRECTORY"
+
+    - name: Save Quint Apalache distribution cache
+      if: steps.quint-cache.outputs.cache-hit != 'true' && steps.prefetch.outputs.should-save == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
       with:
         path: ~/.quint
         key: quint-apalache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.quint-version }}-${{ inputs.apalache-version }}
@@ -75,3 +104,13 @@ runs:
           --base-ref "$QUINT_VERIFY_BASE_REF" \
           --apalache-version "$QUINT_VERIFY_APALACHE_VERSION" \
           --working-directory "$QUINT_VERIFY_WORKING_DIRECTORY"
+
+    # Without an apalache-version the prefetch is skipped and verify downloads
+    # Quint's default Apalache, so save the cache after a successful verify.
+    - name: Save Quint default Apalache distribution cache
+      if: steps.quint-cache.outputs.cache-hit != 'true' && steps.prefetch.outputs.status == 'skipped-no-version'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.quint
+        key: quint-apalache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.quint-version }}-${{ inputs.apalache-version }}

@@ -12,9 +12,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ACTION_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ACTION_DIR))
 import run_verify  # noqa: E402
+
+APALACHE_VERSION = "0.62.4"
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -480,6 +484,379 @@ time.sleep(60)
             self.assertNotEqual(recorded_cwd, work)
             self.assertFalse(recorded_cwd.exists())
             self.assertFalse((work / "_apalache-out").exists())
+
+
+def _write_fake_quint(work: Path, download_sec: float, exit_code: int = 0) -> Path:
+    """Fake quint that downloads Apalache into the Quint home on first use, like the real CLI."""
+    fake_quint = work / "fake-quint"
+    fake_quint.write_text(
+        f"""#!{sys.executable}
+import os, pathlib, sys, time
+
+version = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--apalache-version="))
+home = pathlib.Path(os.environ.get("QUINT_HOME") or pathlib.Path(os.environ["HOME"]) / ".quint")
+root = home / f"apalache-dist-{{version}}" / "apalache"
+if not (root / "bin" / "apalache-mc").is_file():
+    with open({str(work / "downloads.log")!r}, "a", encoding="utf-8") as fh:
+        fh.write(version + "\\n")
+    time.sleep({download_sec})
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    (root / "lib").mkdir(parents=True, exist_ok=True)
+    (root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
+    (root / "lib" / "apalache.jar").write_text("jar", encoding="utf-8")
+sys.exit({exit_code})
+""",
+        encoding="utf-8",
+    )
+    fake_quint.chmod(fake_quint.stat().st_mode | stat.S_IXUSR)
+    return fake_quint
+
+
+def _download_count(work: Path) -> int:
+    log = work / "downloads.log"
+    if not log.is_file():
+        return 0
+    return len(log.read_text(encoding="utf-8").splitlines())
+
+
+class TestApalachePrefetch(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmpdir.name).resolve()
+        self.home = self.work / "home"
+        self.home.mkdir()
+        self.output_file = self.work / "github-output.txt"
+        env = {"HOME": str(self.home), "GITHUB_OUTPUT": str(self.output_file)}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("QUINT_HOME", None)
+
+        self.specs = self.work / "specs"
+        self.specs.mkdir()
+        (self.specs / "spec.qnt").write_text("module spec {}\n", encoding="utf-8")
+        self.manifest = self.specs / "quint-verify.json"
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "specs": [
+                        {
+                            "spec": "spec.qnt",
+                            "invariant": "inv",
+                            "max_steps": 3,
+                            "timeout_sec": 1,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.entry = run_verify.load_manifest(self.manifest)[0]
+        self.dist_root = (
+            self.home / ".quint" / f"apalache-dist-{APALACHE_VERSION}" / "apalache"
+        )
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _github_output(self) -> dict[str, str]:
+        lines = self.output_file.read_text(encoding="utf-8").splitlines()
+        return dict(line.split("=", 1) for line in lines)
+
+    def _main(self, fake_quint: Path, *extra: str) -> int:
+        return run_verify.main(
+            [
+                "--manifest",
+                str(self.manifest),
+                "--mode",
+                "full",
+                "--working-directory",
+                str(self.specs),
+                "--apalache-version",
+                APALACHE_VERSION,
+                "--quint-bin",
+                str(fake_quint),
+                *extra,
+            ]
+        )
+
+    def test_cache_miss_download_inside_spec_timeout_times_out(self) -> None:
+        fake_quint = _write_fake_quint(self.work, download_sec=1.2)
+
+        result = run_verify.run_single_spec(
+            entry=self.entry,
+            working_dir=self.specs,
+            mode="pr",
+            quint_bin=str(fake_quint),
+            apalache_version=APALACHE_VERSION,
+            grace_sec=0.3,
+        )
+
+        self.assertTrue(result.timed_out)
+        self.assertFalse((self.dist_root / "lib" / "apalache.jar").exists())
+
+    def test_prefetch_moves_download_outside_spec_timeout(self) -> None:
+        fake_quint = _write_fake_quint(self.work, download_sec=1.2)
+
+        rc = self._main(fake_quint, "--prefetch-apalache", "--prefetch-timeout-sec", "10")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self._github_output(), {"status": "downloaded", "should-save": "true"}
+        )
+        self.assertTrue((self.dist_root / "lib" / "apalache.jar").is_file())
+
+        result = run_verify.run_single_spec(
+            entry=self.entry,
+            working_dir=self.specs,
+            mode="pr",
+            quint_bin=str(fake_quint),
+            apalache_version=APALACHE_VERSION,
+        )
+        self.assertFalse(result.timed_out)
+        self.assertEqual(result.exit_code, 0)
+        self.assertLess(result.elapsed_sec, self.entry.timeout_sec / 2)
+        self.assertEqual(self._main(fake_quint), 0)
+        self.assertEqual(_download_count(self.work), 1)
+
+    def test_prefetch_skips_when_distribution_is_on_disk(self) -> None:
+        (self.dist_root / "bin").mkdir(parents=True)
+        (self.dist_root / "lib").mkdir()
+        (self.dist_root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
+        (self.dist_root / "lib" / "apalache.jar").write_text("jar", encoding="utf-8")
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        rc = self._main(fake_quint, "--prefetch-apalache")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self._github_output(), {"status": "already-present", "should-save": "false"}
+        )
+        self.assertEqual(_download_count(self.work), 0)
+
+    def test_prefetch_heals_partial_distribution(self) -> None:
+        (self.dist_root / "bin").mkdir(parents=True)
+        (self.dist_root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        result = run_verify.prefetch_apalache(
+            apalache_version=APALACHE_VERSION,
+            has_selected_specs=True,
+            quint_bin=str(fake_quint),
+        )
+
+        self.assertEqual(result, run_verify.PrefetchResult("downloaded"))
+        self.assertEqual(_download_count(self.work), 1)
+        self.assertTrue((self.dist_root / "lib" / "apalache.jar").is_file())
+
+    def test_prefetch_failure_removes_distribution_and_does_not_save(self) -> None:
+        fake_quint = _write_fake_quint(self.work, download_sec=0, exit_code=1)
+
+        rc = self._main(fake_quint, "--prefetch-apalache")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self._github_output(), {"status": "failed", "should-save": "false"}
+        )
+        self.assertFalse(self.dist_root.parent.exists())
+
+    def test_prefetch_honours_quint_home(self) -> None:
+        quint_home = self.work / "quint-home"
+        os.environ["QUINT_HOME"] = str(quint_home)
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        result = run_verify.prefetch_apalache(
+            apalache_version=APALACHE_VERSION,
+            has_selected_specs=True,
+            quint_bin=str(fake_quint),
+        )
+
+        self.assertTrue(result.should_save)
+        self.assertTrue(
+            (quint_home / f"apalache-dist-{APALACHE_VERSION}" / "apalache" / "lib" / "apalache.jar").is_file()
+        )
+        self.assertFalse(self.dist_root.parent.exists())
+
+    def test_relative_quint_home_is_shared_by_prefetch_and_verify(self) -> None:
+        previous_cwd = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, previous_cwd)
+        os.environ["QUINT_HOME"] = "relative-quint-home"
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        prefetch = run_verify.prefetch_apalache(
+            apalache_version=APALACHE_VERSION,
+            has_selected_specs=True,
+            quint_bin=str(fake_quint),
+        )
+        verify = run_verify.run_single_spec(
+            entry=self.entry,
+            working_dir=self.specs,
+            mode="pr",
+            quint_bin=str(fake_quint),
+            apalache_version=APALACHE_VERSION,
+        )
+
+        self.assertEqual(prefetch, run_verify.PrefetchResult("downloaded"))
+        self.assertEqual(verify.exit_code, 0)
+        self.assertEqual(_download_count(self.work), 1)
+        self.assertTrue(
+            (
+                self.work
+                / "relative-quint-home"
+                / f"apalache-dist-{APALACHE_VERSION}"
+                / "apalache"
+                / "lib"
+                / "apalache.jar"
+            ).is_file()
+        )
+
+    def test_prefetch_skips_without_apalache_version(self) -> None:
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        result = run_verify.prefetch_apalache(
+            apalache_version=None,
+            has_selected_specs=True,
+            quint_bin=str(fake_quint),
+        )
+
+        self.assertEqual(result, run_verify.PrefetchResult("skipped-no-version"))
+        self.assertEqual(_download_count(self.work), 0)
+
+    def test_prefetch_skips_when_pr_selects_no_specs(self) -> None:
+        _init_git_repo(self.specs)
+        (self.specs / "README.md").write_text("# repo\n", encoding="utf-8")
+        base = _git_commit_all(self.specs, "initial")
+        (self.specs / "README.md").write_text("# updated\n", encoding="utf-8")
+        _git_commit_all(self.specs, "edit README")
+        fake_quint = _write_fake_quint(self.work, download_sec=0)
+
+        rc = run_verify.main(
+            [
+                "--prefetch-apalache",
+                "--manifest",
+                str(self.manifest),
+                "--mode",
+                "pr",
+                "--base-ref",
+                base,
+                "--working-directory",
+                str(self.specs),
+                "--apalache-version",
+                APALACHE_VERSION,
+                "--quint-bin",
+                str(fake_quint),
+            ]
+        )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self._github_output(), {"status": "skipped-no-specs", "should-save": "false"}
+        )
+        self.assertEqual(_download_count(self.work), 0)
+        self.assertFalse((self.home / ".quint").exists())
+
+
+def _parse_action_steps(text: str) -> list[dict[str, str]]:
+    steps: list[dict[str, str]] = []
+    in_steps = False
+    for line in text.splitlines():
+        if line.strip() == "steps:":
+            in_steps = True
+            continue
+        if not in_steps:
+            continue
+        if line.startswith("    - "):
+            steps.append({})
+            line = "      " + line[len("    - "):]
+        if steps and line.startswith("      ") and not line.startswith("       "):
+            key, _, value = line.strip().partition(":")
+            steps[-1][key] = value.strip()
+    return steps
+
+
+def _parse_action_input_defaults(text: str) -> dict[str, str]:
+    defaults: dict[str, str] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line and not line.startswith(" ") and line != "inputs:" and defaults:
+            break
+        if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
+            current = line.strip()[:-1]
+        elif current and line.strip().startswith("default:"):
+            defaults[current] = line.split("default:", 1)[1].strip()
+    return defaults
+
+
+class TestActionDefinition(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = (ACTION_DIR / "action.yml").read_text(encoding="utf-8")
+        self.steps = _parse_action_steps(self.text)
+
+    def _indexes(self, key: str, value: str) -> list[int]:
+        return [i for i, s in enumerate(self.steps) if s.get(key) == value]
+
+    def _index(self, key: str, value: str) -> int:
+        matches = self._indexes(key, value)
+        self.assertEqual(len(matches), 1, f"expected one step with {key}={value}")
+        return matches[0]
+
+    def _save_guarded_by(self, prefetch_condition: str) -> int:
+        matches = [
+            i
+            for i in self._indexes("uses", "actions/cache/save@v4")
+            if self.steps[i].get("if")
+            == f"steps.quint-cache.outputs.cache-hit != 'true' && {prefetch_condition}"
+        ]
+        self.assertEqual(len(matches), 1, f"expected one save guarded by {prefetch_condition}")
+        self.assertEqual(self.steps[matches[0]].get("continue-on-error"), "true")
+        return matches[0]
+
+    def test_cache_is_saved_after_prefetch_and_before_verify(self) -> None:
+        restore = self._index("uses", "actions/cache/restore@v4")
+        prefetch = self._index("id", "prefetch")
+        save = self._save_guarded_by("steps.prefetch.outputs.should-save == 'true'")
+        verify = self._index("name", "Run Quint verify")
+
+        self.assertLess(restore, prefetch)
+        self.assertLess(prefetch, save)
+        self.assertLess(save, verify)
+        self.assertEqual(self.steps[restore].get("id"), "quint-cache")
+        self.assertIn("--prefetch-apalache", self.text)
+        self.assertNotIn("actions/cache@", self.text)
+
+    def test_cache_without_apalache_version_is_saved_after_verify(self) -> None:
+        verify = self._index("name", "Run Quint verify")
+        save = self._save_guarded_by(
+            "steps.prefetch.outputs.status == 'skipped-no-version'"
+        )
+
+        self.assertLess(verify, save)
+        self.assertEqual(len(self._indexes("uses", "actions/cache/save@v4")), 2)
+
+    def test_original_inputs_keep_their_defaults(self) -> None:
+        defaults = _parse_action_input_defaults(self.text)
+
+        self.assertEqual(
+            {k: defaults.get(k) for k in (
+                "manifest",
+                "mode",
+                "base-ref",
+                "quint-version",
+                "apalache-version",
+                "java-version",
+                "working-directory",
+            )},
+            {
+                "manifest": "quint-verify.json",
+                "mode": "pr",
+                "base-ref": "${{ github.event.pull_request.base.sha }}",
+                "quint-version": '"0.32.0"',
+                "apalache-version": '"0.56.1"',
+                "java-version": '"21"',
+                "working-directory": '"."',
+            },
+        )
 
 
 if __name__ == "__main__":

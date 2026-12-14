@@ -1769,12 +1769,84 @@ assert_acked "35n [PR](<URL>) を確認しました acknowledges" "10" \
   $'[PR](https://github.com/o/r/pull/1#issuecomment-10) を確認しました'
 assert_acked "35o fixed after two levels of parentheses is not a word" "" \
   $'#issuecomment-10 https://example.com/not/((foo))/fixed'
-assert_acked "35p を確認しました right after a URL is not read (red on purpose)" "" \
+assert_acked "35p を確認しました right after a URL acknowledges (ci#46)" "10" \
   $'https://github.com/o/r/pull/1#issuecomment-10を確認しました'
 assert_acked "35q 確認しました: <URL> acknowledges (pair of 35p)" "10" \
   $'確認しました: https://github.com/o/r/pull/1#issuecomment-10'
 assert_acked "35r a contrast word inside a URL does not split it" "" \
   $'#issuecomment-10 https://example.com/not/ましたが/fixed'
+
+# ---------------------------------------------------------------------------
+# 36. j5ik2o/ci#46: (a) cover_flags runs on the paragraph/list-item unit
+# before split_contrast so an adversative word inside a copied item quote does
+# not sever the quote or leak its internal words; (b) URL stripping for
+# acknowledgement words stops before trailing non-ASCII prose so a Japanese
+# acknowledgement word directly after a URL is retained, while non-ASCII URL
+# path/query segments and all negative controls stay red.
+# ---------------------------------------------------------------------------
+assert_ci46_case() {
+  local label="$1"
+  local want_left="$2"
+  local item10="$3"
+  local ack_body="$4"
+  local file="$tmpdir/comments-36.json"
+  write_fixture "$file" \
+    "$(fixture_comment "$pr_url#issuecomment-10" "$item10" "2026-06-02T00:00:00Z" "" reviewer-bot)" \
+    "$(fixture_comment "$pr_url#issuecomment-11" "$scope_item_11" "2026-06-02T00:01:00Z" "" reviewer-bot)" \
+    "$(fixture_comment "$pr_url#issuecomment-900" "$ack_body" "2026-06-02T00:10:00Z" "" alice)"
+  assert_left "$label" "$want_left" "$file"
+}
+
+assert_ci46_case "36a quote with English contrast word (but) acknowledges (ci#43 repro)" "11" \
+  "not fixed but still reproducible" \
+  $'確認しました not fixed but still reproducible #issuecomment-10'
+assert_ci46_case "36b quote-only with English contrast word (both halves < 20 chars) acknowledges" "11" \
+  "not fixed but broken here" \
+  $'not fixed but broken here を確認しました'
+assert_ci46_case "36c quote-only with Japanese contrast word (ましたが + まだ) acknowledges" "11" \
+  "再試行の経路を確認しましたがまだ壊れています" \
+  $'再試行の経路を確認しましたがまだ壊れています を確認しました'
+assert_ci46_case "36d mixed paragraph: quote with contrast word affirmed, other item 未対応" "11" \
+  "not fixed but broken here" \
+  $'not fixed but broken here を確認しましたが #issuecomment-11 は未対応です'
+assert_ci46_case "36e URL directly followed by Japanese ack without space acknowledges" "11" \
+  "Please fix the retry path." \
+  $'https://github.com/j5ik2o/g2g/pull/27#issuecomment-10を確認しました'
+assert_ci46_case "36f URL + Japanese ack + contrast split approves 10 only" "11" \
+  "Please fix the retry path." \
+  $'https://github.com/j5ik2o/g2g/pull/27#issuecomment-10を確認しましたが #issuecomment-11 は未対応です'
+
+# Strict negative controls for ci#46 (must remain blocked).
+assert_ci46_case "36g negative: quote containing 確認しました without author ack stays red" "10 11" \
+  "再試行の経路を確認しましたがまだ壊れています" \
+  $'再試行の経路を確認しましたがまだ壊れています'
+assert_ci46_case "36h negative: adversative clause with 未対応 stays red" "10 11" \
+  "not fixed but broken here" \
+  $'not fixed but broken here の件ですが未対応です'
+assert_ci46_case "36h' negative: adversative clause with 後で確認する stays red" "10 11" \
+  "not fixed but broken here" \
+  $'not fixed but broken here の件ですが後で確認する予定です'
+assert_ci46_case "36h'' negative: adversative clause with will check later stays red" "10 11" \
+  "not fixed but broken here" \
+  $'not fixed but broken here, but will check later'
+assert_ci46_case "36h''' negative: adversative clause with question only stays red" "10 11" \
+  "not fixed but broken here" \
+  $'not fixed but broken here の件ですが、確認済みですか？'
+assert_ci46_case "36i negative: URL pointing to different comment ID without space stays red" "10 11" \
+  "Please fix the retry path." \
+  $'https://github.com/j5ik2o/g2g/pull/27#issuecomment-9999を確認しました'
+assert_ci46_case "36j negative: ack word without reference stays red" "10 11" \
+  "Please fix the retry path." \
+  $'確認しました'
+assert_ci46_case "36k negative: Japanese ack as URL path segment stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 https://example.com/確認しました'
+assert_ci46_case "36k' negative: Japanese ack as URL query value stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 https://example.com/doc?note=確認しました'
+assert_ci46_case "36k'' negative: fixed after non-ASCII URL path segment stays red" "10 11" \
+  "Please fix the retry path." \
+  $'#issuecomment-10 https://example.com/設計/fixed'
 
 # The guidance on red ("赤のときの案内"): for notices that repeat the same
 # text, paste each notice's URL (anchor) with a word on the same line. The
@@ -1786,6 +1858,7 @@ write_fixture "$tmpdir/comments-guide.json" \
 assert_left "guide: duplicated notices stay red when quoted" "1001 1002" "$tmpdir/comments-guide.json"
 if grep -qF '同じ文が並ぶ自動の通知' "$tmpdir/summary.md" \
   && grep -qF '通知ごとに URL（アンカー）を貼り、同じ行に確認の語を添えてください' "$tmpdir/summary.md" \
+  && grep -qF 'URL の後には空白を入れてください' "$tmpdir/summary.md" \
   && grep -qE '#issuecomment-[0-9]+ を確認しました' "$tmpdir/summary.md" \
   && ! grep -qF 'Codex の利用上限' "$tmpdir/summary.md"; then
   printf 'ok - guide: red summary shows the URL-and-word form for repeated notices\n'

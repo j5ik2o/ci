@@ -178,6 +178,14 @@ with:
     another-review-bot	## Automated Review Summary
 ```
 
+### Acknowledging top-level comments
+
+To acknowledge a top-level PR comment or review summary, reply with its URL (or
+anchor, or a unique 20+ character quote from the body) and an explicit
+acknowledgement word such as `確認しました` or `acknowledged` in the same
+paragraph or list item. Put a space after the URL before the acknowledgement
+word (for example, `https://github.com/o/r/pull/1#issuecomment-1001 を確認しました。`).
+
 ### Composite action results
 
 For a single PR, the composite action exposes `evaluation` and

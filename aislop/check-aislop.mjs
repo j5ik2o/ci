@@ -40,9 +40,11 @@
  *
  * aislop 自身の baseline（`aislop baseline write`）は `.aislop/` に置く決まりで、
  * 項目ごとに理由も書けないので、一覧はリポジトリごとに自前で持つ。
- * 指摘はエンジン・規則・ファイル・文言で照合し、行番号は見ない（前後の行を
- * 足しても一覧を直さずに済むように）。同じエンジン・規則・ファイル・文言の
- * 指摘が複数あるときは、一覧にも同じ数だけ並べる。
+ * 指摘はエンジン・規則・ファイル・文言で照合し、行番号は直接見ない（前後の行を
+ * 足しても一覧を直さずに済むように）。さらに、各項目へ任意の `contextHash`
+ * （指摘行と前後非空 1 行ずつを正規化した SHA-256 先頭 16 文字）を付けると、
+ * 行番号シフトに耐えつつ同一ファイル内での同種指摘の差し替えを防げる（issue #53）。
+ * 同じ条件の指摘が複数あるときは、一覧にも同じ数だけ並べる。
  *
  * aislop は既定で利用統計を外（eu.i.posthog.com）へ送り、設定の telemetry.enabled
  * が既定の true のままだと CI=true でも止まらない。外への送信は承認が要るので、
@@ -166,17 +168,143 @@ export function resolveConfig(argv = [], env = {}, cwd = process.cwd()) {
 const keyOf = ({ engine, rule, file, message }) =>
   `${engine}\0${rule}\0${file}\0${message}`;
 
+/** 受け入れ項目の `contextHash` の形式（SHA-256 先頭 16 文字の小文字 16 進文字列）。 */
+export const CONTEXT_HASH_PATTERN = /^[0-9a-f]{16}$/;
+
+function normalizeSourceLines(content) {
+  return content
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim().replace(/\s+/g, " "));
+}
+
+function computeContextHashFromLines(lines, line) {
+  if (!Number.isInteger(line) || line < 1 || line > lines.length) return null;
+  const idx = line - 1;
+  const target = lines[idx];
+  let prev = "";
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (lines[i].length > 0) {
+      prev = lines[i];
+      break;
+    }
+  }
+  let next = "";
+  for (let i = idx + 1; i < lines.length; i += 1) {
+    if (lines[i].length > 0) {
+      next = lines[i];
+      break;
+    }
+  }
+  return createHash("sha256")
+    .update(`${prev}\n${target}\n${next}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/**
+ * ソース本文と 1 始まりの行番号から、行シフト耐性のある位置アンカー（SHA-256 先頭 16 文字）を計算する。
+ * 指摘行と前後の最も近い非空行（前後空白除去・連続空白圧縮）を連結してハッシュ化する。
+ * 行番号が 1 以上の整数でない、またはファイル行数の範囲外なら null を返す。
+ */
+export function computeContextHash(content, line) {
+  if (typeof content !== "string") return null;
+  return computeContextHashFromLines(normalizeSourceLines(content), line);
+}
+
+function createFileLinesLoader({ root, readFile } = {}) {
+  const cache = new Map();
+  const resolvedRoot =
+    typeof root === "string" && root.length > 0 ? path.resolve(root) : null;
+  return (filePath) => {
+    if (typeof filePath !== "string" || filePath.length === 0) return null;
+    if (cache.has(filePath)) return cache.get(filePath);
+    let lines = null;
+    if (typeof readFile === "function") {
+      try {
+        const content = readFile(filePath);
+        lines = typeof content === "string" ? normalizeSourceLines(content) : null;
+      } catch {
+        lines = null;
+      }
+    } else if (resolvedRoot !== null) {
+      const targetPath = path.resolve(resolvedRoot, filePath);
+      const rel = path.relative(resolvedRoot, targetPath);
+      if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+        try {
+          lines = normalizeSourceLines(readFileSync(targetPath, "utf8"));
+        } catch {
+          lines = null;
+        }
+      }
+    }
+    cache.set(filePath, lines);
+    return lines;
+  };
+}
+
+/**
+ * 受け入れ一覧 `accepted` の各項目（特に任意の `contextHash`）を検証し、不備の配列を返す（空なら妥当）。
+ */
+export function validateAcceptedFindings(accepted) {
+  if (!Array.isArray(accepted)) {
+    return ["accepted は配列で指定してください。"];
+  }
+  const errors = [];
+  for (const [groupIndex, group] of accepted.entries()) {
+    if (!isPlainObject(group) || !Array.isArray(group.findings)) {
+      errors.push(
+        `accepted[${groupIndex}] は findings 配列を持つオブジェクトで指定してください。`,
+      );
+      continue;
+    }
+    for (const [findingIndex, finding] of group.findings.entries()) {
+      if (!isPlainObject(finding)) {
+        errors.push(
+          `accepted[${groupIndex}].findings[${findingIndex}] はオブジェクトで指定してください。`,
+        );
+        continue;
+      }
+      if (
+        finding.contextHash !== undefined &&
+        (typeof finding.contextHash !== "string" ||
+          !CONTEXT_HASH_PATTERN.test(finding.contextHash))
+      ) {
+        errors.push(
+          `accepted[${groupIndex}].findings[${findingIndex}].contextHash は 16 桁の小文字 16 進文字列（SHA-256 先頭 16 文字）で指定してください。`,
+        );
+      }
+    }
+  }
+  return errors;
+}
+
 /**
  * 一覧（accepted の findings）と scan の diagnostics を突き合わせる。
  * unlisted は一覧に無い warn 以上の指摘、resolved は一覧にあるのに出なくなった指摘。
+ * contextHash 付き項目を先に完全一致で消費し、残りを contextHash なしの旧形式項目へフォールバックする
+ * 2 段階照合にすることで、diagnostics の並び順に依存しない多重集合照合を保つ。
  */
-export function compareFindings(accepted, diagnostics) {
-  const remaining = new Map();
+export function compareFindings(accepted, diagnostics, options = {}) {
+  const anchoredRemaining = new Map();
+  const legacyRemaining = new Map();
   for (const finding of accepted.flatMap((group) => group.findings)) {
-    const key = keyOf(finding);
-    remaining.set(key, [...(remaining.get(key) ?? []), finding]);
+    const baseKey = keyOf(finding);
+    if (finding.contextHash !== undefined) {
+      const anchoredKey = `${baseKey}\0${finding.contextHash}`;
+      anchoredRemaining.set(anchoredKey, [
+        ...(anchoredRemaining.get(anchoredKey) ?? []),
+        finding,
+      ]);
+    } else {
+      legacyRemaining.set(baseKey, [
+        ...(legacyRemaining.get(baseKey) ?? []),
+        finding,
+      ]);
+    }
   }
-  const unlisted = [];
+  const getLines = createFileLinesLoader(options);
+  const pending = [];
   for (const diagnostic of diagnostics) {
     if (!GATED_SEVERITIES.has(diagnostic.severity)) continue;
     const finding = {
@@ -185,11 +313,37 @@ export function compareFindings(accepted, diagnostics) {
       file: diagnostic.filePath,
       message: diagnostic.message,
     };
-    const listed = remaining.get(keyOf(finding));
-    if (listed?.length) listed.pop();
-    else unlisted.push({ ...finding, line: diagnostic.line });
+    const lines = getLines(diagnostic.filePath);
+    const contextHash =
+      lines === null ? null : computeContextHashFromLines(lines, diagnostic.line);
+    const baseKey = keyOf(finding);
+    if (contextHash !== null) {
+      const listed = anchoredRemaining.get(`${baseKey}\0${contextHash}`);
+      if (listed?.length) {
+        listed.pop();
+        continue;
+      }
+    }
+    pending.push({ finding, baseKey, line: diagnostic.line, contextHash });
   }
-  return { unlisted, resolved: [...remaining.values()].flat() };
+  const unlisted = [];
+  for (const item of pending) {
+    const listed = legacyRemaining.get(item.baseKey);
+    if (listed?.length) {
+      listed.pop();
+    } else {
+      unlisted.push({
+        ...item.finding,
+        line: item.line,
+        ...(item.contextHash !== null ? { contextHash: item.contextHash } : {}),
+      });
+    }
+  }
+  const resolved = [
+    ...anchoredRemaining.values(),
+    ...legacyRemaining.values(),
+  ].flat();
+  return { unlisted, resolved };
 }
 
 /** resolve で解決できない道具の名前を返す。 */
@@ -1044,10 +1198,21 @@ export function assertReportShape(report) {
 }
 
 /** 一覧と scan の JSON から、落ちる理由を文の配列で返す。空なら通る。 */
-export function checkReport(list, report, probeTool, requiredLanguages) {
+export function checkReport(
+  list,
+  report,
+  probeTool,
+  requiredLanguages,
+  options = {},
+) {
+  const acceptedErrors = validateAcceptedFindings(list.accepted);
+  if (acceptedErrors.length > 0) {
+    return [`accepted 設定が不正です: ${acceptedErrors.join(" ")}`];
+  }
   const { unlisted, resolved } = compareFindings(
     list.accepted,
     report.diagnostics,
+    options,
   );
   const failures = [];
   const coverageProblem = checkCoverage(report, list.coverage, requiredLanguages);
@@ -1090,9 +1255,10 @@ export function checkReport(list, report, probeTool, requiredLanguages) {
       [
         `受け入れ一覧に無い warn 以上の指摘が ${unlisted.length} 件あります。`,
         ...unlisted.map(
-          (f) => `  ${f.file}:${f.line}  ${f.engine}  ${f.rule}  ${f.message}`,
+          (f) =>
+            `  ${f.file}:${f.line}  ${f.engine}  ${f.rule}  ${f.message}${f.contextHash ? `  (contextHash: ${f.contextHash})` : ""}`,
         ),
-        "直すか、残す理由があるなら一覧の理由が合う群（無ければ新しい群）に engine・rule・file・message を足してください。",
+        "直すか、残す理由があるなら一覧の理由が合う群（無ければ新しい群）に engine・rule・file・message（行番号がある指摘は contextHash も）を足してください。",
         "aislop は作業ツリーをそのまま読むので、追跡していない手元のファイルの指摘も出ます。",
       ].join("\n"),
     );
@@ -1103,7 +1269,8 @@ export function checkReport(list, report, probeTool, requiredLanguages) {
       [
         `一覧にあるが出なくなった指摘が ${fixed.length} 件あります。直したのなら受け入れ一覧から消してください（群が空になったら群ごと消す）。`,
         ...fixed.map(
-          (f) => `  ${f.file}  ${f.engine}  ${f.rule}  ${f.message}`,
+          (f) =>
+            `  ${f.file}  ${f.engine}  ${f.rule}  ${f.message}${f.contextHash ? `  (contextHash: ${f.contextHash})` : ""}`,
         ),
       ].join("\n"),
     );
@@ -1569,16 +1736,18 @@ export async function runChecks({
   logFailure,
   root,
   scopeDeps,
+  readSourceFile,
 }) {
   const list = readList();
   const configErrors = [
+    ...validateAcceptedFindings(list.accepted),
     ...validateCoverageConfig(list.coverage),
     ...validateScopeConfig(list.scope),
   ];
   if (configErrors.length > 0) {
     logFailure(
       [
-        `${acceptedLabel} の設定（coverage / scope）が不正です:`,
+        `${acceptedLabel} の設定（accepted / coverage / scope）が不正です:`,
         ...configErrors.map((line) => `  ${line}`),
       ].join("\n"),
     );
@@ -1595,7 +1764,10 @@ export async function runChecks({
   const observeScala = requiredLanguages.has("scala");
   const scanResult = await runScan(observeScala);
   const report = scan(scanResult);
-  const failures = checkReport(list, report, probeTool, requiredLanguages);
+  const failures = checkReport(list, report, probeTool, requiredLanguages, {
+    root,
+    readFile: readSourceFile,
+  });
   if (observeScala) {
     const problem = checkScalaAnalysis(scanResult.scalaReceipt, report);
     if (problem !== null) failures.push(problem);

@@ -14,7 +14,8 @@ anti-empty-pass checks below are mandatory, distribution is canonical
 
 - `check-aislop.mjs` — the checker. Compares `aislop scan --json` output
   with the caller's accepted list (`engine` / `rule` / `file` / `message`,
-  line numbers ignored) and fails when they disagree.
+  plus optional line-shift-resilient `contextHash`) and fails when they
+  disagree.
 - `check-aislop.test.mjs` — the checker's tests (`node --test`). Pure-logic
   tests run anywhere; tests that need a real aislop installation or a real
   accepted list read `AISLOP_CHECK_ROOT`, `AISLOP_CHECK_ACCEPTED`, and
@@ -65,6 +66,80 @@ The checker also keeps the earlier safeguards: tools that aislop resolves
 from its own location (oxlint, biome, knip) are resolution-checked before
 the scan, biome must actually run, and an engine whose accepted findings
 all disappear is treated as suspected-stopped rather than fixed.
+
+## Location anchor `contextHash` on accepted findings (issue #53)
+
+Matching only by `(engine, rule, file, message)` count lets a same-file
+warning swap slip through: fixing one accepted warning and introducing a new
+warning of the same kind elsewhere in the same file keeps the count equal.
+
+Each finding in `scripts/aislop-accepted.json` can carry an optional
+`contextHash` field (16 lowercase hex characters, SHA-256 prefix) to anchor
+the warning to its surrounding code without pinning a raw line number:
+
+```json
+{
+  "engine": "ai-slop",
+  "rule": "ai-slop/console-leftover",
+  "file": "src/app.js",
+  "message": "console.log/debug/info statement left in production code",
+  "contextHash": "a1b2c3d4e5f60718"
+}
+```
+
+### How `contextHash` is computed
+
+For a diagnostic with a 1-based `line` in `filePath`:
+
+1. Normalize line endings (`\r\n` / `\r` to `\n`), trim each line, and
+   collapse internal whitespace runs to a single space.
+2. Take the target line (`lines[line - 1]`), the nearest non-empty line
+   before it (`""` at start of file), and the nearest non-empty line after
+   it (`""` at end of file).
+3. Compute `SHA-256("${prev}\n${target}\n${next}")` and take the first 16
+   lowercase hex characters.
+
+Inserting or deleting lines elsewhere in the file (or blank lines /
+re-indentation around the block) preserves the exact same `contextHash`.
+Fixing the original site and adding a new warning at a different site in the
+same file produces a different `contextHash` and fails closed with exit 1.
+
+### Backwards compatibility and matching order
+
+- **Legacy entries remain valid**: existing `aislop-accepted.json` findings
+  without `contextHash` keep matching by `(engine, rule, file, message)`
+  count so downstream repositories do not break on upgrade.
+- **Two-phase multiset matching**: `compareFindings` matches anchored
+  (`contextHash`) entries first and falls back to legacy count-only entries
+  only for remaining unmatched diagnostics. This makes matching independent
+  of diagnostic ordering and ensures an anchored entry is never satisfied by
+  an unrelated location.
+- **Fail-closed validation**: malformed `contextHash` values (non-string,
+  empty, whitespace-padded, uppercase, wrong length, or non-hex) fail with
+  exit 1 before `aislop scan` runs.
+
+### Populating and updating `contextHash`
+
+`check-aislop.mjs` does not have an auto-write baseline subcommand because
+each accepted group carries a human-written `reason`. To record or update
+`contextHash`:
+
+- Run the check; when an unlisted diagnostic has a valid line in a readable
+  file, the failure output prints `(contextHash: <16-hex>)` on that line.
+- Or compute it directly via `computeContextHash(content, line)` exported
+  from `aislop/check-aislop.mjs`.
+
+### Edge cases
+
+- **Diagnostics without line numbers (e.g., `line: 0` for
+  `complexity/file-too-large`)**: `computeContextHash` returns `null`. Omit
+  `contextHash` for file-level findings. If an accepted entry sets
+  `contextHash` on a diagnostic whose hash cannot be computed (`line: 0` or
+  unreadable file), it fails closed.
+- **Byte-identical code snippets in the same file**: two identical snippets
+  with identical nearest non-empty neighbor lines produce the same
+  `contextHash`. Multiset accounting still enforces the exact count for that
+  hash (e.g., 1 anchored entry fails if 2 identical sites exist).
 
 ## Optional `coverage` and `scope` checks (issues #59, #28, #54)
 

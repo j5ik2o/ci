@@ -807,7 +807,10 @@ describe("受け入れ一覧の形", () => {
       assert.ok(group.findings.length > 0);
       for (const finding of group.findings) {
         assert.ok(list.engines.includes(finding.engine));
-        assert.deepEqual(Object.keys(finding).sort(), [
+        const keys = Object.keys(finding)
+          .filter((key) => key !== "contextHash")
+          .sort();
+        assert.deepEqual(keys, [
           "engine",
           "file",
           "message",
@@ -817,9 +820,11 @@ describe("受け入れ一覧の形", () => {
     }
   });
 
-  it("任意の coverage・scope 欄があればスキーマを満たす", () => {
+  it("任意の accepted.contextHash・coverage・scope 欄があればスキーマを満たす", () => {
+    assert.equal(typeof checker.validateAcceptedFindings, "function");
     assert.equal(typeof checker.validateCoverageConfig, "function");
     assert.equal(typeof checker.validateScopeConfig, "function");
+    assert.deepEqual(checker.validateAcceptedFindings(list.accepted), []);
     if (list.coverage !== undefined) {
       assert.deepEqual(checker.validateCoverageConfig(list.coverage), []);
     }
@@ -2914,5 +2919,365 @@ describe("aislop 0.24.0 互換・負の対照（issue #72）", () => {
     });
     assert.equal(code, 0);
     assert.match(successes.join("\n"), /aislop@0\.24\.0/);
+  });
+});
+
+describe("受け入れ一覧の contextHash 位置アンカー（issue #53）", () => {
+  const mkReport = (diagnostics) => ({
+    schemaVersion: "1",
+    cliVersion: "0.24.0",
+    score: 95,
+    scoreable: true,
+    coverage: { supportedFiles: 3, unsupportedFiles: 0, dominantUnsupported: null },
+    engines: {
+      "ai-slop": { issues: diagnostics.length, skipped: false },
+    },
+    diagnostics,
+  });
+
+  const runWithRoot = async ({ root, list, diagnostics }) => {
+    const successes = [];
+    const failures = [];
+    const code = await runChecks({
+      root,
+      readList: () => list,
+      resolve: () => "/resolved",
+      runBiome: () => ({ status: 0 }),
+      runScan: () => ({
+        stdout: JSON.stringify(mkReport(diagnostics)),
+        stderr: "",
+        status: 0,
+      }),
+      probeTool: () => false,
+      acceptedLabel: "scripts/aislop-accepted.json",
+      logSuccess: (m) => successes.push(m),
+      logFailure: (m) => failures.push(m),
+    });
+    return { code, successes: successes.join("\n"), failures: failures.join("\n") };
+  };
+
+  it("同一ファイル・同種指摘の差し替え: 旧形式（contextHash なし）は後方互換で通り、contextHash 付きは fail-closed で落ちる", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-ctx-swap-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+
+    const originalSource = [
+      "export function originalSite(x) {",
+      '  console.log("original", x);',
+      "  return x + 1;",
+      "}",
+      "",
+      "export function otherSite(y) {",
+      "  return y * 2;",
+      "}",
+    ].join("\n");
+    writeFileSync(path.join(dir, "src", "app.js"), originalSource, "utf8");
+
+    const originalHash = checker.computeContextHash(originalSource, 2);
+    assert.match(originalHash, /^[0-9a-f]{16}$/);
+
+    // 元の指摘を直し、同じファイル内の別箇所へ同種の指摘を新規導入する
+    const swappedSource = [
+      "export function originalSite(x) {",
+      "  return x + 1;",
+      "}",
+      "",
+      "export function otherSite(y) {",
+      '  console.log("new-site", y);',
+      "  return y * 2;",
+      "}",
+    ].join("\n");
+    writeFileSync(path.join(dir, "src", "app.js"), swappedSource, "utf8");
+
+    const swappedHash = checker.computeContextHash(swappedSource, 6);
+    assert.notEqual(swappedHash, originalHash);
+
+    const baseFinding = {
+      engine: "ai-slop",
+      rule: "ai-slop/console-leftover",
+      file: "src/app.js",
+      message: "console.log/debug/info statement left in production code",
+    };
+    const swappedDiagnostic = createDiagnostic({
+      engine: baseFinding.engine,
+      rule: baseFinding.rule,
+      filePath: baseFinding.file,
+      message: baseFinding.message,
+      line: 6,
+    });
+
+    // 負の対照: contextHash なしの旧形式は後方互換で通る
+    const legacyResult = await runWithRoot({
+      root: dir,
+      list: {
+        engines: ["ai-slop"],
+        missingToolsAllowed: {},
+        accepted: [{ reason: "旧形式の後方互換", findings: [baseFinding] }],
+      },
+      diagnostics: [swappedDiagnostic],
+    });
+    assert.equal(legacyResult.code, 0);
+
+    // contextHash 付きは差し替えを検知して exit 1 で落ちる
+    const anchoredResult = await runWithRoot({
+      root: dir,
+      list: {
+        engines: ["ai-slop"],
+        missingToolsAllowed: {},
+        accepted: [
+          {
+            reason: "アンカー付き受け入れ",
+            findings: [{ ...baseFinding, contextHash: originalHash }],
+          },
+        ],
+      },
+      diagnostics: [swappedDiagnostic],
+    });
+    assert.equal(anchoredResult.code, 1);
+    assert.match(anchoredResult.failures, /受け入れ一覧に無い warn 以上の指摘が 1 件あります/);
+    assert.match(anchoredResult.failures, new RegExp(swappedHash));
+  });
+
+  it("行番号シフト耐性: 上部に 20 行以上のコメント・関数を挿入して行番号がずれても contextHash 付きは通る", async (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-ctx-shift-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+
+    const originalSource = [
+      "export function targetFn(value) {",
+      '  console.log("keep", value);',
+      "  return value;",
+      "}",
+    ].join("\n");
+    const hash = checker.computeContextHash(originalSource, 2);
+
+    const insertedHeader = Array.from(
+      { length: 22 },
+      (_, i) => `// added header comment line ${i + 1}`,
+    );
+    const shiftedSource = [
+      ...insertedHeader,
+      "export function helper() { return 42; }",
+      "",
+      "export function targetFn(value) {",
+      "",
+      '    console.log("keep", value);',
+      "",
+      "  return value;",
+      "}",
+    ].join("\n");
+    writeFileSync(path.join(dir, "src", "shifted.js"), shiftedSource, "utf8");
+
+    const shiftedLine = shiftedSource.split("\n").indexOf('    console.log("keep", value);') + 1;
+    assert.ok(shiftedLine >= 25);
+
+    const finding = {
+      engine: "ai-slop",
+      rule: "ai-slop/console-leftover",
+      file: "src/shifted.js",
+      message: "console.log/debug/info statement left in production code",
+      contextHash: hash,
+    };
+    const result = await runWithRoot({
+      root: dir,
+      list: {
+        engines: ["ai-slop"],
+        missingToolsAllowed: {},
+        accepted: [{ reason: "行シフト耐性確認", findings: [finding] }],
+      },
+      diagnostics: [
+        createDiagnostic({
+          engine: finding.engine,
+          rule: finding.rule,
+          filePath: finding.file,
+          message: finding.message,
+          line: shiftedLine,
+        }),
+      ],
+    });
+    assert.equal(result.code, 0, result.failures);
+  });
+
+  it("同一スニペット重複とアンカー付き・旧形式混在の多重集合照合が順序非依存で正確である", () => {
+    const identicalSource = [
+      "if (a) {",
+      '  console.log("same");',
+      "}",
+      "if (a) {",
+      '  console.log("same");',
+      "}",
+    ].join("\n");
+    const identicalHash = checker.computeContextHash(identicalSource, 2);
+    assert.equal(checker.computeContextHash(identicalSource, 5), identicalHash);
+
+    const base = createFinding({
+      engine: "ai-slop",
+      rule: "ai-slop/console-leftover",
+      file: "src/dup.js",
+      message: "console.log/debug/info statement left in production code",
+    });
+    const diagAt = (line) =>
+      createDiagnostic({
+        engine: base.engine,
+        rule: base.rule,
+        filePath: base.file,
+        message: base.message,
+        line,
+      });
+
+    // 同一ハッシュの指摘が 2 件あるとき、受け入れ 1 件なら 1 件 unlisted、2 件なら一致
+    const oneAccepted = compareFindings(
+      createAccepted([{ ...base, contextHash: identicalHash }]),
+      [diagAt(2), diagAt(5)],
+      { readFile: () => identicalSource },
+    );
+    assert.equal(oneAccepted.unlisted.length, 1);
+    assert.equal(oneAccepted.resolved.length, 0);
+
+    const twoAccepted = compareFindings(
+      createAccepted([
+        { ...base, contextHash: identicalHash },
+        { ...base, contextHash: identicalHash },
+      ]),
+      [diagAt(2), diagAt(5)],
+      { readFile: () => identicalSource },
+    );
+    assert.deepEqual(twoAccepted, { unlisted: [], resolved: [] });
+
+    // アンカー付き 1 件 + 旧形式 1 件の混在: diagnostics の並び順に関わらず一致
+    const mixedSource = [
+      "function siteA() {",
+      '  console.log("A");',
+      "  return 1;",
+      "}",
+      "function siteB() {",
+      '  console.log("B");',
+      "  return 2;",
+      "}",
+      "function siteC() {",
+      '  console.log("C");',
+      "  return 3;",
+      "}",
+    ].join("\n");
+    const hashA = checker.computeContextHash(mixedSource, 2);
+    const hashB = checker.computeContextHash(mixedSource, 6);
+    const hashC = checker.computeContextHash(mixedSource, 10);
+    assert.notEqual(hashA, hashB);
+    assert.notEqual(hashA, hashC);
+
+    const mixedAccepted = createAccepted([
+      { ...base, contextHash: hashA },
+      { ...base },
+    ]);
+    const forward = compareFindings(
+      mixedAccepted,
+      [diagAt(2), diagAt(6)],
+      { readFile: () => mixedSource },
+    );
+    assert.deepEqual(forward, { unlisted: [], resolved: [] });
+
+    const reversed = compareFindings(
+      mixedAccepted,
+      [diagAt(6), diagAt(2)],
+      { readFile: () => mixedSource },
+    );
+    assert.deepEqual(reversed, { unlisted: [], resolved: [] });
+
+    // アンカー対象 (siteA) が消えて無関係な 2 箇所 (siteB, siteC) になってもアンカーは満たされない
+    const unrelatedPair = compareFindings(
+      mixedAccepted,
+      [diagAt(6), diagAt(10)],
+      { readFile: () => mixedSource },
+    );
+    assert.equal(unrelatedPair.unlisted.length, 1);
+    assert.equal(unrelatedPair.resolved.length, 1);
+    assert.equal(unrelatedPair.resolved[0].contextHash, hashA);
+
+    // アンカー付き指摘に対して line: 0 やファイル読取不能では一致しない（fail-closed）
+    const noLine = compareFindings(
+      createAccepted([{ ...base, contextHash: hashA }]),
+      [diagAt(0)],
+      { readFile: () => mixedSource },
+    );
+    assert.equal(noLine.unlisted.length, 1);
+    assert.equal(noLine.resolved.length, 1);
+  });
+
+  it("不正な contextHash（非文字列・空・空白混入・大文字・桁不足/超過・非16進）は fail-closed で拒否する", async () => {
+    const invalidValues = [
+      null,
+      1234567890123456,
+      true,
+      {},
+      [],
+      "",
+      "   ",
+      " 0123456789abcdef ",
+      "0123456789ABCDEF",
+      "0123456789abcde",
+      "0123456789abcdef0",
+      "0123456789abcdeg",
+    ];
+    for (const badHash of invalidValues) {
+      const list = {
+        engines: ["ai-slop"],
+        missingToolsAllowed: {},
+        accepted: [
+          {
+            reason: "不正値テスト",
+            findings: [
+              {
+                engine: "ai-slop",
+                rule: "ai-slop/console-leftover",
+                file: "src/app.js",
+                message: "msg",
+                contextHash: badHash,
+              },
+            ],
+          },
+        ],
+      };
+      const schemaErrors = checker.validateAcceptedFindings(list.accepted);
+      assert.ok(schemaErrors.length > 0, `expected schema error for ${JSON.stringify(badHash)}`);
+
+      let scanCalled = false;
+      const failures = [];
+      const code = await runChecks({
+        readList: () => list,
+        resolve: () => "/resolved",
+        runBiome: () => ({ status: 0 }),
+        runScan: () => {
+          scanCalled = true;
+          return { stdout: JSON.stringify(mkReport([])), stderr: "", status: 0 };
+        },
+        probeTool: () => false,
+        acceptedLabel: "scripts/aislop-accepted.json",
+        logSuccess: assert.fail,
+        logFailure: (m) => failures.push(m),
+      });
+      assert.equal(code, 1, `expected exit 1 for ${JSON.stringify(badHash)}`);
+      assert.equal(scanCalled, false, "不正な contextHash は scan 前に失敗する");
+      assert.match(failures.join("\n"), /contextHash/);
+
+      const reportFailures = checkReport(list, mkReport([]), () => false);
+      assert.ok(reportFailures.some((f) => /contextHash/.test(f)));
+    }
+  });
+
+  it("computeContextHash は CRLF/LF・前後空白の差異を吸収し、範囲外や 0 行目では null を返す", () => {
+    const lf = "const a = 1;\n  const b =   2;\nconst c = 3;\n";
+    const crlf = "const a = 1;\r\n\tconst   b = 2;  \r\nconst c = 3;\r\n";
+    assert.equal(
+      checker.computeContextHash(lf, 2),
+      checker.computeContextHash(crlf, 2),
+    );
+    assert.equal(checker.computeContextHash(lf, 0), null);
+    assert.equal(checker.computeContextHash(lf, -1), null);
+    assert.equal(checker.computeContextHash(lf, 1.5), null);
+    assert.equal(checker.computeContextHash(lf, 99), null);
+    assert.notEqual(
+      checker.computeContextHash("same();\nother();\n", 1),
+      checker.computeContextHash("other();\nsame();\n", 2),
+    );
   });
 });

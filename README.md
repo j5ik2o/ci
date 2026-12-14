@@ -106,7 +106,42 @@ on:
 The shared workflow takes the PR number from `workflow_run.pull_requests` and
 skips `workflow_run` events that have no same-repository PR. GitHub leaves that
 list empty for runs started by `issue_comment` (for example an `@takt` comment)
-and for fork PRs, so those runs still rely on a later event or the schedule.
+and for fork PRs, so those runs still rely on a later event or a manual
+`workflow_dispatch` refresh.
+
+### Fork pull requests
+
+The reusable workflow never checks out or executes caller or fork PR code. It
+checks out only `j5ik2o/ci` at `ci_ref` with `persist-credentials: false` and
+reads PR metadata through the GitHub API.
+
+Whether `review-thread-resolution` publishes `Check unresolved comments` on a
+fork PR head SHA depends on the trigger event's `GITHUB_TOKEN` permissions:
+
+- **Base-repository events (`workflow_dispatch`, `workflow_run`,
+  `issue_comment`, `schedule`, `pull_request_target`)**: GitHub runs these
+  events in the base repository context with the workflow's `statuses: write`
+  permission. After evaluating review threads and top-level comments, the
+  script publishes `Check unresolved comments` on the fork PR head SHA so
+  protected branches with `enforce_admins=true` can merge clean external fork
+  PRs. If the token still lacks `statuses: write` (HTTP 403), the script logs a
+  warning and skips status publication instead of failing the run.
+- **Read-only fork PR events (`pull_request`, `pull_request_review`,
+  `pull_request_review_comment`)**: GitHub restricts `GITHUB_TOKEN` to
+  read-only for fork PRs on these events by default. The script evaluates the
+  PR and sets `evaluation` and `evaluated-head`, but skips publishing the
+  synthetic commit status safely.
+
+For a fork PR whose review threads are clean, trigger `workflow_dispatch`
+(passing `pr_number`, or leaving it empty to refresh all open PRs) or post an
+`issue_comment` on the PR to publish `Check unresolved comments` on the fork
+head SHA.
+
+**Fallback procedure when a status cannot be published on a fork PR head**: if
+a repository policy or caller setup prevents publishing `Check unresolved
+comments` to a fork PR head SHA, push the exact fork PR head commit SHA to a
+branch in the base repository so GitHub evaluates that commit under
+same-repository permissions.
 
 CI gate callers should pass `wait_for_other_checks: "false"`. In that mode,
 unresolved review state still fails the reusable workflow job so a caller's

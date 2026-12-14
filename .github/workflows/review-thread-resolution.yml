@@ -24,7 +24,7 @@ on:
         type: string
         default: "true"
       publish_status:
-        description: Publish the synthetic commit status on same-repository PR heads.
+        description: Publish the synthetic commit status on PR heads when the trigger event has base-repository write permissions (same-repository PRs, and fork PRs on base-permission events).
         required: false
         type: string
         default: "true"

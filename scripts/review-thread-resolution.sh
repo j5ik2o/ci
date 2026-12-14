@@ -64,6 +64,17 @@ bool_is_true() {
   esac
 }
 
+event_can_publish_fork_status() {
+  case "${1:-}" in
+    workflow_dispatch|workflow_run|issue_comment|schedule|pull_request_target)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 resolve_pr_number() {
   local explicit_pr_number="${PR_NUMBER:-}"
 
@@ -143,6 +154,7 @@ publish_status() {
   local head_ref_oid="$1"
   local state="$2"
   local description="${3:-Review-thread gate ${2}.}"
+  local is_fork_pr="${4:-0}"
   local payload
   local response
   local error_file
@@ -176,6 +188,10 @@ publish_status() {
       --input - \
       2> "$error_file" <<< "$payload"
   )"; then
+    if [[ "$is_fork_pr" -eq 1 ]] && grep -Eqi 'HTTP 403|Resource not accessible by integration' "$error_file"; then
+      echo "::warning::Skipping synthetic commit status for fork PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403)."
+      return 0
+    fi
     echo "::error::Failed to publish commit status via GitHub API."
     cat "$error_file" >&2
     return 1
@@ -192,6 +208,10 @@ publish_status() {
   fi
 
   if jq -e '.message? // empty' <<< "$response" >/dev/null; then
+    if [[ "$is_fork_pr" -eq 1 ]] && jq -r '.message // ""' <<< "$response" | grep -qi 'Resource not accessible by integration'; then
+      echo "::warning::Skipping synthetic commit status for fork PR head ($head_ref_oid) because the GitHub token lacks statuses:write permission (HTTP 403)."
+      return 0
+    fi
     echo "::error::GitHub API returned an error message while publishing commit status."
     jq -r '.message' <<< "$response" >&2
     return 1
@@ -1050,11 +1070,12 @@ check_pr() {
   local result=0
 
   ERROR_STATUS_SHA=""
+  ERROR_STATUS_IS_FORK=0
   EVALUATION=unavailable
   EVALUATED_HEAD=""
   evaluate_pr "$1" || result=$?
   if [[ "$result" -eq 1 && -n "$ERROR_STATUS_SHA" ]]; then
-    publish_status "$ERROR_STATUS_SHA" error "Review-thread evaluation failed; see the workflow run." || true
+    publish_status "$ERROR_STATUS_SHA" error "Review-thread evaluation failed; see the workflow run." "$ERROR_STATUS_IS_FORK" || true
   fi
   return "$result"
 }
@@ -1076,6 +1097,7 @@ evaluate_pr() {
   local unacknowledged_count
   local summary
   local can_publish_status=1
+  local is_fork_pr=0
 
   if [[ -z "$pr_number" || ! "$pr_number" =~ ^[0-9]+$ ]]; then
     echo "::error::PR number must be numeric: $pr_number"
@@ -1111,7 +1133,11 @@ evaluate_pr() {
   fi
 
   if [[ "$head_repository" != "$OWNER/$REPO" ]]; then
-    echo "::notice::Skipping synthetic commit status for fork PR head ($head_repository)."
+    is_fork_pr=1
+  fi
+
+  if [[ "$is_fork_pr" -eq 1 ]] && ! event_can_publish_fork_status "$EVENT_NAME"; then
+    echo "::notice::Skipping synthetic commit status for fork PR head ($head_repository) on read-only event '${EVENT_NAME:-unknown}'."
     can_publish_status=0
   elif bool_is_true "$SKIP_STATUS_FOR_DEPENDABOT" && [[ "$pr_author" == "dependabot[bot]" || "$pr_author" == "dependabot" ]]; then
     echo "::notice::Skipping synthetic commit status for Dependabot PR author ($pr_author)."
@@ -1119,6 +1145,7 @@ evaluate_pr() {
   fi
   if [[ "$can_publish_status" -eq 1 ]]; then
     ERROR_STATUS_SHA="$head_ref_oid"
+    ERROR_STATUS_IS_FORK="$is_fork_pr"
   fi
 
   latest_head_ref_oid="$(fetch_pr_head_oid "$pr_number")" || return 1
@@ -1162,14 +1189,14 @@ evaluate_pr() {
   if [[ "$unresolved_count" -eq 0 && "$unacknowledged_count" -eq 0 ]]; then
     EVALUATION=clear
     if [[ "$can_publish_status" -eq 1 ]]; then
-      publish_status "$head_ref_oid" success || return 1
+      publish_status "$head_ref_oid" success "" "$is_fork_pr" || return 1
     fi
     return 0
   fi
 
   EVALUATION=blocked
   if [[ "$can_publish_status" -eq 1 ]]; then
-    publish_status "$head_ref_oid" failure || return 1
+    publish_status "$head_ref_oid" failure "" "$is_fork_pr" || return 1
   fi
   echo "::error::$unresolved_count unresolved PR review thread(s) and $unacknowledged_count unacknowledged top-level PR comment(s) or review summary comment(s) remain on PR #$pr_number."
   return 2
@@ -1228,6 +1255,7 @@ run_single_pr() {
 }
 
 ERROR_STATUS_SHA=""
+ERROR_STATUS_IS_FORK=0
 
 main() {
   PR_NUMBER="$(resolve_pr_number)"

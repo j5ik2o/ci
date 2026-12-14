@@ -647,11 +647,19 @@ def url_flags($s):
   | (blank_urls($s; url_body; url_tail) | explode) as $m
   | [ range(0; $o | length) as $i | $m[$i] == 32 and $o[$i] != 32 ];
 
-# 確認の語を読まない URL の位置の印（4 回目の直し）。scheme から空白まで（括弧も ASCII でない文字も含む）。
-# 確認の語では外し過ぎが赤の側なので、広く取る（2 段以上の括弧 `…/not/((foo))/fixed` の `fixed` も読まない）。
+# 確認の語を読まない URL の位置の印。通常の URL と Markdown リンク先 `](https://...)` は
+# 空白まで（\S+）すべて除外する。裸の GitHub コメント／レビュー／スレッドのアンカー URL の直後に
+# 空白なしで非 ASCII の文だけが続く場合（例: `https://github.com/o/r/pull/1#issuecomment-1001を確認しました`）
+# に限り、URL 部分だけを除外して直後の日本語の確認語を残す。
+def bare_anchor_url_re:
+  "(?i)(?<!\\()(?<u>https?://[^/\\s]+/[^\\s#]+#(?:issuecomment-[0-9]+|pullrequestreview-[0-9]+|discussion_r[0-9]+))(?=[^\\s\\x00-\\x7f]+(?:\\s|$))";
+
 def url_flags_wide($s):
   ($s | explode) as $o
-  | (blank_urls($s; "\\S+"; "") | explode) as $m
+  | ($s
+     | gsub(bare_anchor_url_re; .u | gsub("."; " "))
+     | blank_urls(.; "\\S+"; "")
+     | explode) as $m
   | [ range(0; $o | length) as $i | $m[$i] == 32 and $o[$i] != 32 ];
 
 def quote_text($c):
@@ -869,20 +877,28 @@ def polarity:
 # 節を切る前に、逆接の接続（`ましたが`・`ですが`・`けど`・`ものの`、英語の `but`・`however`・`although`・
 # `whereas`）の位置に改行を入れる。読点の無い `#10 は確認しましたが #11 は未対応です` や
 # `#10 is fixed but #11 is not fixed` を 2 つの節に分ける。参照の照合は元の本文で行う。
-# URL の中（url_flags_wide の広い範囲）には改行を入れない（4 回目の直し。`https://…/not/ましたが/fixed` を
-# 2 つに切ると、URL の残りの `/fixed` を確認の語と読む）。位置は match の offset で取り、indices を使わない。
-def split_contrast:
+# URL の中（url_flags_wide）と、段落・リストの項目の単位で照合済みの項目の写し（$cf）の中には改行を入れず、
+# 挿入した改行に合わせて $cf の位置も揃えて返す。位置は match の offset で取り、indices を使わない。
+def split_contrast($cf):
   . as $t
   | url_flags_wide($t) as $wf
   | ([ ($t | match("((ました|です|でした|ません)が|けれども|けれど|けど|ものの)(?![、，,])"; "g")
-          | select(($wf[.offset] // false) | not) | .offset + .length),
+          | select((($wf[.offset] // false) or ($cf[.offset] // false)) | not)
+          | .offset + .length),
        ($t | match("(?i)[ \\t](but|however|although|whereas)\\b"; "g")
-          | select(($wf[.offset + 1] // false) | not) | .offset + 1) ]) as $pts
+          | select((($wf[.offset + 1] // false) or ($cf[.offset + 1] // false)) | not)
+          | .offset + 1) ]) as $pts
   | ($t | explode) as $cs
-  | [ range(0; ($cs | length) + 1) as $i
-      | (if any($pts[]; . == $i) then [10] else [] end) + (if $i < ($cs | length) then [$cs[$i]] else [] end) ]
-  | add // []
-  | implode;
+  | {
+      text: ([ range(0; ($cs | length) + 1) as $i
+               | (if any($pts[]; . == $i) then [10] else [] end)
+                 + (if $i < ($cs | length) then [$cs[$i]] else [] end) ]
+             | add // [] | implode),
+      cover: ([ range(0; ($cs | length) + 1) as $i
+                | (if any($pts[]; . == $i) then [false] else [] end)
+                  + (if $i < ($cs | length) then [$cf[$i] // false] else [] end) ]
+              | add // [])
+    };
 
 # 文字列 $t が指す項目の位置（$its の key）。id か、その項目だけが持つ 20 文字の断片。
 # $excl は既定で外した通知の quote_text。通知は項目にならないが、「ほかの項目」には数える（3 回目の直し）。
@@ -926,8 +942,9 @@ def acked_keys($its; $excl):
   | attach_targets($us) as $tg
   | [ range(0; $us | length) as $j
       | select($us[$j].type != "block")
-      | ($us[$j].text | split_contrast) as $st
-      | ($st | clauses(cover_flags($st | ascii_downcase; $texts); url_flags($st); url_flags_wide($st))
+      | cover_flags($us[$j].text | ascii_downcase; $texts) as $cf
+      | ($us[$j].text | split_contrast($cf)) as $sc
+      | ($sc.text | clauses($sc.cover; url_flags($sc.text); url_flags_wide($sc.text))
              | map(. + {pol: polarity})) as $cl
       | { j: $j, type: $us[$j].type, cl: $cl,
           pol: (if any($cl[]; .pol == "pos") and any($cl[]; .pol == "neg") then "mixed"
@@ -1080,7 +1097,7 @@ build_summary() {
     if [[ "$unacknowledged_count" -gt 0 ]]; then
       echo "### Unacknowledged top-level PR comments or review summaries"
       echo
-      jq -r '.[] | "- by \(.author.login // "unknown") updated at \((.updatedAt // .createdAt)): \(.url // "no comment URL")\n  確認するには、返信にこの URL を含めるか、本文を 20 文字以上引用し、\n  「確認しました」などの語を添えてください（URL は長さを問いません）。\n  引用はコードフェンスで囲んでもかまいません。\n  ほかの項目にもある文（定型文）と、URL の一部は引用として数えません。\n  確認の語は、URL・引用と同じ段落かリストの項目に書いてください。\n  引用（行頭の >、「」）の中の語と、「未対応です」「not been fixed」\n  「確認済みではありません」のような打ち消しは確認として数えません。"' <<< "$unacknowledged"
+      jq -r '.[] | "- by \(.author.login // "unknown") updated at \((.updatedAt // .createdAt)): \(.url // "no comment URL")\n  確認するには、返信にこの URL を含めるか、本文を 20 文字以上引用し、\n  「確認しました」などの語を添えてください（URL は長さを問いません）。\n  引用はコードフェンスで囲んでもかまいません。\n  ほかの項目にもある文（定型文）と、URL の一部は引用として数えません。\n  確認の語は、URL・引用と同じ段落かリストの項目に書いてください（URL の後には空白を入れてください）。\n  引用（行頭の >、「」）の中の語と、「未対応です」「not been fixed」\n  「確認済みではありません」のような打ち消しは確認として数えません。"' <<< "$unacknowledged"
       echo
       echo "同じ文が並ぶ自動の通知（レート制限の通知が 2 回など）は、引用ではどれも確認になりません。"
       echo "通知ごとに URL（アンカー）を貼り、同じ行に確認の語を添えてください。"

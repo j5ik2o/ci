@@ -634,6 +634,46 @@ class TestApalachePrefetch(unittest.TestCase):
         )
         self.assertEqual(_download_count(self.work), 0)
 
+    def _check_presence(self, apalache_version: str) -> int:
+        return run_verify.main(
+            [
+                "--check-apalache-present",
+                "--apalache-version",
+                apalache_version,
+                "--manifest",
+                str(self.work / "no-such-manifest.json"),
+            ]
+        )
+
+    def test_presence_check_reports_a_distribution_baked_into_the_runner(self) -> None:
+        (self.dist_root / "bin").mkdir(parents=True)
+        (self.dist_root / "lib").mkdir()
+        (self.dist_root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
+        (self.dist_root / "lib" / "apalache.jar").write_text("jar", encoding="utf-8")
+
+        self.assertEqual(self._check_presence(APALACHE_VERSION), 0)
+        self.assertEqual(self._github_output(), {"present": "true"})
+
+    def test_presence_check_reports_a_partial_distribution_as_absent(self) -> None:
+        (self.dist_root / "bin").mkdir(parents=True)
+        (self.dist_root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
+
+        self.assertEqual(self._check_presence(APALACHE_VERSION), 0)
+        self.assertEqual(self._github_output(), {"present": "false"})
+
+    def test_presence_check_reports_absent_without_a_distribution(self) -> None:
+        self.assertEqual(self._check_presence(APALACHE_VERSION), 0)
+        self.assertEqual(self._github_output(), {"present": "false"})
+
+    def test_presence_check_reports_absent_without_apalache_version(self) -> None:
+        (self.dist_root / "bin").mkdir(parents=True)
+        (self.dist_root / "lib").mkdir()
+        (self.dist_root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
+        (self.dist_root / "lib" / "apalache.jar").write_text("jar", encoding="utf-8")
+
+        self.assertEqual(self._check_presence(""), 0)
+        self.assertEqual(self._github_output(), {"present": "false"})
+
     def test_prefetch_heals_partial_distribution(self) -> None:
         (self.dist_root / "bin").mkdir(parents=True)
         (self.dist_root / "bin" / "apalache-mc").write_text("bin", encoding="utf-8")
@@ -824,6 +864,19 @@ class TestActionDefinition(unittest.TestCase):
         self.assertEqual(self.steps[restore].get("id"), "quint-cache")
         self.assertIn("--prefetch-apalache", self.text)
         self.assertNotIn("actions/cache@", self.text)
+
+    def test_cache_restore_is_skipped_when_apalache_is_on_the_runner(self) -> None:
+        presence = self._index("id", "local-apalache")
+        restore = self._index("uses", "actions/cache/restore@v4")
+        prefetch = self._index("id", "prefetch")
+
+        self.assertLess(presence, restore)
+        self.assertIn("--check-apalache-present", self.text)
+        self.assertEqual(
+            self.steps[restore].get("if"),
+            "steps.local-apalache.outputs.present != 'true'",
+        )
+        self.assertNotIn("if", self.steps[prefetch])
 
     def test_cache_without_apalache_version_is_saved_after_verify(self) -> None:
         verify = self._index("name", "Run Quint verify")

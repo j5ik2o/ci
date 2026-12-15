@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -828,6 +829,15 @@ def _parse_action_input_defaults(text: str) -> dict[str, str]:
     return defaults
 
 
+def _evaluate_output_inequality(condition: str, outputs: dict[str, str]) -> bool:
+    match = re.fullmatch(
+        r"steps\.local-apalache\.outputs\.([a-z-]+) != '([^']*)'", condition
+    )
+    if match is None:
+        raise AssertionError(f"unexpected restore condition: {condition!r}")
+    return outputs.get(match.group(1), "") != match.group(2)
+
+
 class TestActionDefinition(unittest.TestCase):
     def setUp(self) -> None:
         self.text = (ACTION_DIR / "action.yml").read_text(encoding="utf-8")
@@ -877,6 +887,23 @@ class TestActionDefinition(unittest.TestCase):
             "steps.local-apalache.outputs.present != 'true'",
         )
         self.assertNotIn("if", self.steps[prefetch])
+
+    def test_cache_restore_runs_when_the_presence_check_fails(self) -> None:
+        presence = self._index("id", "local-apalache")
+        restore = self._index("uses", "actions/cache/restore@v4")
+
+        self.assertEqual(self.steps[presence].get("continue-on-error"), "true")
+        # A failed step sets no outputs, and GitHub reads an unset output as ''.
+        condition = self.steps[restore].get("if", "")
+        self.assertEqual(
+            _evaluate_output_inequality(condition, outputs={}), True
+        )
+        self.assertEqual(
+            _evaluate_output_inequality(condition, outputs={"present": "false"}), True
+        )
+        self.assertEqual(
+            _evaluate_output_inequality(condition, outputs={"present": "true"}), False
+        )
 
     def test_cache_without_apalache_version_is_saved_after_verify(self) -> None:
         verify = self._index("name", "Run Quint verify")

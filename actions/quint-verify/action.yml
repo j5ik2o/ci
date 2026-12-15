@@ -54,8 +54,23 @@ runs:
         fi
         npm install -g "@informalsystems/quint@${QUINT_VERSION}"
 
+    # A runner image can carry the distribution already. Then the cache restore
+    # is skipped, and the pre-fetch finds it, so nothing is downloaded or saved.
+    # If this check fails, `present` stays unset and the restore runs as before.
+    - name: Check for a local Apalache distribution
+      id: local-apalache
+      continue-on-error: true
+      shell: bash
+      env:
+        QUINT_VERIFY_APALACHE_VERSION: ${{ inputs.apalache-version }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/run_verify.py" \
+          --check-apalache-present \
+          --apalache-version "$QUINT_VERIFY_APALACHE_VERSION"
+
     - name: Restore Quint Apalache distribution cache
       id: quint-cache
+      if: steps.local-apalache.outputs.present != 'true'
       uses: actions/cache/restore@v4
       with:
         path: ~/.quint

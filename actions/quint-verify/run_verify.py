@@ -721,6 +721,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Only download the Apalache distribution into the Quint home when selected specs need it.",
     )
     parser.add_argument(
+        "--check-apalache-present",
+        action="store_true",
+        help="Only report whether the Apalache distribution of --apalache-version is in the Quint home.",
+    )
+    parser.add_argument(
         "--prefetch-timeout-sec",
         type=int,
         default=300,
@@ -757,6 +762,16 @@ def run_prefetch(args: argparse.Namespace, has_selected_specs: bool) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.check_apalache_present:
+        present = bool(args.apalache_version) and is_apalache_present(args.apalache_version)
+        print(
+            f"quint-verify: apalache-version={args.apalache_version or '(unset)'} "
+            f"present={str(present).lower()} in {quint_home()}",
+            flush=True,
+        )
+        write_github_output({"present": str(present).lower()})
+        return 0
+
     working_dir = Path(args.working_directory).resolve()
     manifest_arg = Path(args.manifest)
     manifest_path = (

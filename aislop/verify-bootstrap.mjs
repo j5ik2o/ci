@@ -290,8 +290,8 @@ function readLocalCanonicalHashes(root, canonicalDir) {
   let realRoot;
   let realCanonicalDir;
   try {
-    realRoot = realpathSync(root);
-    realCanonicalDir = realpathSync(canonicalDir);
+    realRoot = realpathSync.native(root);
+    realCanonicalDir = realpathSync.native(canonicalDir);
   } catch (error) {
     throw new VerifyError(
       "canonical-invalid",
@@ -339,7 +339,7 @@ function readLocalCanonicalHashes(root, canonicalDir) {
     }
     let realFilePath;
     try {
-      realFilePath = realpathSync(filePath);
+      realFilePath = realpathSync.native(filePath);
     } catch (error) {
       throw new VerifyError(
         "canonical-invalid",

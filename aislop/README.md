@@ -431,7 +431,8 @@ The check runs these steps in order and stops at the first failure:
      files (not symbolic links) directly inside that canonical directory.
      If these local checks fail while repository and ref match, verification
      fails immediately with `reason=canonical-invalid` and never falls back
-     to the network.
+     to the network. This fast path relies on `j5ik2o/ci` never creating a
+     branch with the same name as a release tag `aislop-check-vN`.
    - **Network fallback (tag mismatch or direct CLI)**: Otherwise, the three
      canonical files are fetched from
      `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<name>`

@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import http from "node:http";
 import {
   existsSync,
   mkdirSync,
@@ -28,6 +29,7 @@ import {
   assertCacheDirOutsideRoot,
   cacheRootDir,
   childTimeoutMs,
+  fetchCanonicalFile,
   fetchTimeoutMs,
   remainingBudgetMs,
   runPinnedCommand,
@@ -971,5 +973,781 @@ describe("起動役の自己 SHA-256 照合（issue #52）", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("正本取得の一時障害リトライ", () => {
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const ref = "aislop-check-v12";
+  const fileName = "check-aislop.mjs";
+  const bodyBytes = Buffer.from("// canonical checker\nexport const ok = true;\n");
+  const expectedHash = sha256(bodyBytes);
+  const makeTempCache = (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "aislop-retry-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const okResponse = (bytes = bodyBytes) => new Response(bytes, { status: 200 });
+
+  it("HTTP 503 → 200 で回復し、キャッシュ保存・ハッシュ照合・body.cancel() 呼び出しを確認する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const sleeps = [];
+    let attempts = 0;
+    let cancelled = 0;
+    const fetchImpl = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          status: 503,
+          body: {
+            cancel: async () => {
+              cancelled += 1;
+            },
+          },
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return okResponse();
+    };
+    const cachePath = await fetchCanonicalFile(
+      ref,
+      fileName,
+      expectedHash,
+      cacheDir,
+      60_000,
+      {
+        fetchImpl,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    );
+    assert.equal(attempts, 2);
+    assert.equal(cancelled, 1);
+    assert.deepEqual(sleeps, [1_000]);
+    assert.equal(cachePath, path.join(cacheDir, fileName));
+    assert.deepEqual(readFileSync(cachePath), bodyBytes);
+  });
+
+  it("HTTP 429 → 500 → 599 → 200 で 4 試行目に回復する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const sleeps = [];
+    const statuses = [429, 500, 599, 200];
+    let attempts = 0;
+    const fetchImpl = async () => {
+      const status = statuses[attempts];
+      attempts += 1;
+      return status === 200 ? okResponse() : new Response("retry", { status });
+    };
+    const cachePath = await fetchCanonicalFile(
+      ref,
+      fileName,
+      expectedHash,
+      cacheDir,
+      60_000,
+      {
+        fetchImpl,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
+    );
+    assert.equal(attempts, 4);
+    assert.deepEqual(sleeps, [1_000, 2_000, 4_000]);
+    assert.deepEqual(readFileSync(cachePath), bodyBytes);
+  });
+
+  it("許可リストの一時的ネットワーク例外（ECONNRESET / UND_ERR_SOCKET / 本文切断）→ 200 で回復する", async (t) => {
+    for (const [label, makeFetch] of [
+      [
+        "ECONNRESET",
+        (counter) => async () => {
+          counter.n += 1;
+          if (counter.n === 1) {
+            throw new TypeError("fetch failed", {
+              cause: Object.assign(new Error("read ECONNRESET"), {
+                code: "ECONNRESET",
+              }),
+            });
+          }
+          return okResponse();
+        },
+      ],
+      [
+        "UND_ERR_SOCKET",
+        (counter) => async () => {
+          counter.n += 1;
+          if (counter.n === 1) {
+            throw new TypeError("fetch failed", {
+              cause: Object.assign(new Error("other side closed"), {
+                code: "UND_ERR_SOCKET",
+              }),
+            });
+          }
+          return okResponse();
+        },
+      ],
+      [
+        "本文読み取り中の UND_ERR_BODY_TIMEOUT",
+        (counter) => async () => {
+          counter.n += 1;
+          if (counter.n === 1) {
+            return {
+              status: 200,
+              arrayBuffer: async () => {
+                throw Object.assign(new Error("body timeout"), {
+                  code: "UND_ERR_BODY_TIMEOUT",
+                });
+              },
+            };
+          }
+          return okResponse();
+        },
+      ],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      const sleeps = [];
+      const counter = { n: 0 };
+      const cachePath = await fetchCanonicalFile(
+        ref,
+        fileName,
+        expectedHash,
+        cacheDir,
+        60_000,
+        {
+          fetchImpl: makeFetch(counter),
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        },
+      );
+      assert.equal(counter.n, 2, label);
+      assert.deepEqual(sleeps, [1_000], label);
+      assert.deepEqual(readFileSync(cachePath), bodyBytes, label);
+    }
+  });
+
+  it("503 連続でリトライ上限を超過すると 4 試行でエラーになる", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const sleeps = [];
+    let attempts = 0;
+    const fetchImpl = async () => {
+      attempts += 1;
+      return new Response("unavailable", { status: 503 });
+    };
+    await assert.rejects(
+      () =>
+        fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+          fetchImpl,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      /HTTP 503/,
+    );
+    assert.equal(attempts, 4);
+    assert.deepEqual(sleeps, [1_000, 2_000, 4_000]);
+    assert.equal(existsSync(path.join(cacheDir, fileName)), false);
+  });
+
+  it("タイムアウト系例外は最大 1 回リトライ（計 2 試行）で打ち切り、毎回新しい AbortSignal を渡す", async (t) => {
+    for (const [label, makeError] of [
+      ["TimeoutError", () => new DOMException("timed out", "TimeoutError")],
+      ["AbortError", () => new DOMException("aborted", "AbortError")],
+      [
+        "UND_ERR_CONNECT_TIMEOUT",
+        () =>
+          new TypeError("fetch failed", {
+            cause: Object.assign(new Error("connect timeout"), {
+              code: "UND_ERR_CONNECT_TIMEOUT",
+            }),
+          }),
+      ],
+      [
+        "ETIMEDOUT",
+        () =>
+          new TypeError("fetch failed", {
+            cause: Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+          }),
+      ],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      const sleeps = [];
+      const signals = [];
+      const fetchImpl = async (_url, init) => {
+        signals.push(init?.signal);
+        throw makeError();
+      };
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl,
+            sleep: async (ms) => {
+              sleeps.push(ms);
+            },
+          }),
+        /取得できませんでした/,
+        label,
+      );
+      assert.equal(signals.length, 2, `${label}: 計 2 試行で打ち切り`);
+      assert.ok(signals[0] instanceof AbortSignal, label);
+      assert.ok(signals[1] instanceof AbortSignal, label);
+      assert.notEqual(signals[0], signals[1], `${label}: 毎回新しい AbortSignal`);
+      assert.deepEqual(sleeps, [1_000], label);
+    }
+  });
+
+  it("残り予算（remainingBudgetMs）が不足すると待機せずリトライを打ち切る", async (t) => {
+    for (const [label, remainingAfterFirst] of [
+      ["delayMs > remaining (500ms 残り)", 500],
+      ["delayMs === remaining (1000ms 残り)", 1_000],
+      ["remaining <= 0 (0ms 残り)", 0],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      const sleeps = [];
+      let attempts = 0;
+      let currentTime = 10_000;
+      const budgetMs = 5_000;
+      const startedAt = 10_000;
+      const fetchImpl = async () => {
+        attempts += 1;
+        currentTime = startedAt + (budgetMs - remainingAfterFirst);
+        return new Response("unavailable", { status: 503 });
+      };
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, budgetMs, {
+            fetchImpl,
+            budgetMs,
+            startedAt,
+            now: () => currentTime,
+            sleep: async (ms) => {
+              sleeps.push(ms);
+            },
+          }),
+        /HTTP 503/,
+        label,
+      );
+      assert.equal(attempts, 1, label);
+      assert.deepEqual(sleeps, [], label);
+    }
+  });
+
+  it("非一時的エラー（非リトライ HTTP ステータス・空本文・不正応答・非許可例外・ハッシュ不一致）は試行 1 回で即失敗する", async (t) => {
+    const cases = [
+      ["HTTP 404", () => new Response("not found", { status: 404 }), /HTTP 404/],
+      ["HTTP 400", () => new Response("bad", { status: 400 }), /HTTP 400/],
+      ["HTTP 403", () => new Response("forbidden", { status: 403 }), /HTTP 403/],
+      ["HTTP 600", () => ({ status: 600 }), /HTTP 600/],
+      ["HTTP 204", () => new Response(null, { status: 204 }), /HTTP 204/],
+      ["空本文", () => new Response(Buffer.alloc(0), { status: 200 }), /応答の本文が空/],
+      ["不正応答 null", () => null, /応答が不正/],
+      ["不正応答 status 欠如", () => ({}), /応答が不正/],
+      ["不正応答 arrayBuffer 欠如", () => ({ status: 200 }), /応答が不正/],
+      [
+        "自己署名証明書",
+        () => {
+          throw new TypeError("fetch failed", {
+            cause: Object.assign(new Error("self signed certificate"), {
+              code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+            }),
+          });
+        },
+        /fetch failed/,
+      ],
+      [
+        "HTTP 解析エラー",
+        () => {
+          throw new TypeError("fetch failed", {
+            cause: Object.assign(new Error("Parse Error"), {
+              code: "HPE_INVALID_CONSTANT",
+            }),
+          });
+        },
+        /fetch failed/,
+      ],
+      [
+        "壊れた gzip",
+        () => ({
+          status: 200,
+          arrayBuffer: async () => {
+            throw Object.assign(new Error("incorrect header check"), {
+              code: "Z_DATA_ERROR",
+            });
+          },
+        }),
+        /incorrect header check/,
+      ],
+      [
+        "cause 無し TypeError('fetch failed')",
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        /fetch failed/,
+      ],
+      [
+        "ERR_INVALID_URL",
+        () => {
+          throw Object.assign(new TypeError("Invalid URL"), {
+            code: "ERR_INVALID_URL",
+          });
+        },
+        /Invalid URL/,
+      ],
+      [
+        "redirect メッセージ例外",
+        () => {
+          throw new TypeError("fetch failed", {
+            cause: new Error("unexpected redirect"),
+          });
+        },
+        /fetch failed/,
+      ],
+      [
+        "SHA-256 ハッシュ不一致",
+        () => okResponse(Buffer.from("different content")),
+        /ハッシュが pin と合いません/,
+      ],
+    ];
+    for (const [label, handler, pattern] of cases) {
+      const cacheDir = makeTempCache(t);
+      const sleeps = [];
+      let attempts = 0;
+      const fetchImpl = async () => {
+        attempts += 1;
+        return handler();
+      };
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl,
+            sleep: async (ms) => {
+              sleeps.push(ms);
+            },
+          }),
+        pattern,
+        label,
+      );
+      assert.equal(attempts, 1, `${label}: 1 回のみ`);
+      assert.deepEqual(sleeps, [], `${label}: 待機なし`);
+      assert.equal(existsSync(path.join(cacheDir, fileName)), false, label);
+    }
+  });
+
+  it("実 http.createServer の 302 リダイレクト応答に対し、実 fetch は追従もリトライもせず 1 回で即失敗する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    let serverHits = 0;
+    const server = http.createServer((_req, res) => {
+      serverHits += 1;
+      res.writeHead(302, { Location: "/elsewhere" });
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(() => resolve())));
+    const { port } = server.address();
+    const realFetch = globalThis.fetch;
+    let attempts = 0;
+    const sleeps = [];
+    await assert.rejects(
+      () =>
+        fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+          fetchImpl: (_url, init) => {
+            attempts += 1;
+            return realFetch(`http://127.0.0.1:${port}/redirect`, init);
+          },
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      /取得できませんでした/,
+    );
+    assert.equal(attempts, 1);
+    assert.equal(serverHits, 1);
+    assert.deepEqual(sleeps, []);
+  });
+
+  it("注入オプション不正値（maxRetries / retryDelaysMs / sleep / now）を入口で検証する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const dummyFetch = async () => okResponse();
+    for (const badMax of [-1, 1.5, 6, Number.NaN, "2"]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            maxRetries: badMax,
+          }),
+        RangeError,
+      );
+    }
+    for (const badDelays of ["1000", [-1], [Number.POSITIVE_INFINITY], [null]]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            retryDelaysMs: badDelays,
+          }),
+        RangeError,
+      );
+    }
+    for (const badSleep of [null, 123, "noop"]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            sleep: badSleep,
+          }),
+        TypeError,
+      );
+    }
+    await assert.rejects(
+      () =>
+        fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+          fetchImpl: dummyFetch,
+          now: "not-a-fn",
+        }),
+      TypeError,
+    );
+    for (const badBudget of [-1, Number.NaN, Number.POSITIVE_INFINITY, "1000"]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            budgetMs: badBudget,
+          }),
+        RangeError,
+      );
+    }
+    for (const badStartedAt of [Number.NaN, Number.POSITIVE_INFINITY, "0"]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            startedAt: badStartedAt,
+          }),
+        RangeError,
+      );
+    }
+  });
+
+  it("budgetMs と timeoutMs が異なるとき、startedAt と now() からの残り予算で試行タイムアウトを配線する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const observedTimeouts = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      observedTimeouts.push(ms);
+      return realTimeout(ms);
+    });
+    const sleeps = [];
+    let currentTime = 12_000; // startedAt(10_000) より 2_000ms 経過済み
+    let attempts = 0;
+    const fetchImpl = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        currentTime += 500; // 試行 1 に 500ms 消費 -> 残り 2_500ms
+        return new Response("unavailable", { status: 503 });
+      }
+      return okResponse();
+    };
+    const cachePath = await fetchCanonicalFile(
+      ref,
+      fileName,
+      expectedHash,
+      cacheDir,
+      60_000, // timeoutMs は 60_000 だが、budgetMs=5_000 と startedAt=10_000 が優先される
+      {
+        fetchImpl,
+        budgetMs: 5_000,
+        startedAt: 10_000,
+        now: () => currentTime,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          currentTime += ms; // 1_000ms 待機 -> 残り 1_500ms
+        },
+      },
+    );
+    assert.equal(attempts, 2);
+    assert.deepEqual(sleeps, [1_000]);
+    assert.deepEqual(observedTimeouts, [3_000, 1_500]);
+    assert.deepEqual(readFileSync(cachePath), bodyBytes);
+  });
+
+  it("残り予算 0（timeoutMs=0 または remaining<=0）のときは fetchImpl を 1 回も呼ばずに失敗する", async (t) => {
+    for (const [label, timeoutMs, options] of [
+      ["timeoutMs = 0", 0, {}],
+      [
+        "remaining <= 0 (startedAt + budgetMs <= now)",
+        60_000,
+        { budgetMs: 5_000, startedAt: 10_000, now: () => 15_000 },
+      ],
+      [
+        "remaining < 0",
+        60_000,
+        { budgetMs: 5_000, startedAt: 10_000, now: () => 16_000 },
+      ],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, timeoutMs, {
+            fetchImpl: async () => {
+              attempts += 1;
+              return okResponse();
+            },
+            ...options,
+          }),
+        /制限時間を超過/,
+        label,
+      );
+      assert.equal(attempts, 0, `${label}: fetchImpl を呼ばない`);
+    }
+  });
+
+  it("許可リストのエラーコードおよびエラー名全件がリトライ対象として回復する", async (t) => {
+    const retryableCodes = [
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ECONNABORTED",
+      "EPIPE",
+      "ENOTFOUND",
+      "EAI_AGAIN",
+      "EHOSTUNREACH",
+      "ENETUNREACH",
+      "UND_ERR_SOCKET",
+      "UND_ERR_CLOSED",
+      "UND_ERR_DESTROYED",
+      "UND_ERR_ABORTED",
+      "ETIMEDOUT",
+      "UND_ERR_CONNECT_TIMEOUT",
+      "UND_ERR_HEADERS_TIMEOUT",
+      "UND_ERR_BODY_TIMEOUT",
+    ];
+    for (const code of retryableCodes) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      const cachePath = await fetchCanonicalFile(
+        ref,
+        fileName,
+        expectedHash,
+        cacheDir,
+        60_000,
+        {
+          fetchImpl: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              throw new TypeError("fetch failed", {
+                cause: Object.assign(new Error(`err ${code}`), { code }),
+              });
+            }
+            return okResponse();
+          },
+          sleep: async () => {},
+        },
+      );
+      assert.equal(attempts, 2, `code=${code}`);
+      assert.deepEqual(readFileSync(cachePath), bodyBytes, `code=${code}`);
+    }
+    const retryableNames = [
+      "SocketError",
+      "TimeoutError",
+      "AbortError",
+      "ConnectTimeoutError",
+      "HeadersTimeoutError",
+      "BodyTimeoutError",
+    ];
+    for (const name of retryableNames) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      const cachePath = await fetchCanonicalFile(
+        ref,
+        fileName,
+        expectedHash,
+        cacheDir,
+        60_000,
+        {
+          fetchImpl: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              const err = new Error(`err ${name}`);
+              err.name = name;
+              throw err;
+            }
+            return okResponse();
+          },
+          sleep: async () => {},
+        },
+      );
+      assert.equal(attempts, 2, `name=${name}`);
+      assert.deepEqual(readFileSync(cachePath), bodyBytes, `name=${name}`);
+    }
+  });
+
+  it("redirect 文言と許可リスト code を併せ持つ例外や NON_RETRYABLE_CODES は 1 回で即失敗する", async (t) => {
+    const cases = [
+      [
+        "redirect 文言 + ECONNRESET",
+        () =>
+          new TypeError("unexpected redirect", {
+            cause: Object.assign(new Error("read ECONNRESET"), {
+              code: "ECONNRESET",
+            }),
+          }),
+      ],
+      [
+        "cause に redirect 文言 + 親に UND_ERR_SOCKET",
+        () =>
+          Object.assign(
+            new Error("socket error", { cause: new Error("redirect blocked") }),
+            { code: "UND_ERR_SOCKET" },
+          ),
+      ],
+      [
+        "ERR_INVALID_URL",
+        () => Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL" }),
+      ],
+      [
+        "ERR_INVALID_ARG_TYPE + ECONNRESET cause",
+        () =>
+          Object.assign(
+            new TypeError("Invalid arg type", {
+              cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+            }),
+            { code: "ERR_INVALID_ARG_TYPE" },
+          ),
+      ],
+      [
+        "ERR_INVALID_ARG_VALUE",
+        () =>
+          Object.assign(new TypeError("Invalid arg value"), {
+            code: "ERR_INVALID_ARG_VALUE",
+          }),
+      ],
+    ];
+    for (const [label, makeError] of cases) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      const sleeps = [];
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: async () => {
+              attempts += 1;
+              throw makeError();
+            },
+            sleep: async (ms) => {
+              sleeps.push(ms);
+            },
+          }),
+        /取得できませんでした/,
+        label,
+      );
+      assert.equal(attempts, 1, `${label}: 1 回のみ`);
+      assert.deepEqual(sleeps, [], `${label}: 待機なし`);
+    }
+  });
+
+  it("response.body.cancel() が reject しても元の HTTP エラーが隠されない", async (t) => {
+    for (const [status, expectedAttempts] of [
+      [404, 1],
+      [503, 4],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      let cancelCalls = 0;
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: async () => {
+              attempts += 1;
+              return {
+                status,
+                body: {
+                  cancel: async () => {
+                    cancelCalls += 1;
+                    throw new Error("cancel failed");
+                  },
+                },
+              };
+            },
+            sleep: async () => {},
+          }),
+        new RegExp(`HTTP ${status}`),
+        `status=${status}`,
+      );
+      assert.equal(attempts, expectedAttempts, `status=${status}`);
+      assert.equal(cancelCalls, expectedAttempts, `status=${status}`);
+    }
+  });
+
+  it("maxRetries が retryDelaysMs.length より大きいときは末尾遅延を再利用する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const sleeps = [];
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+          fetchImpl: async () => {
+            attempts += 1;
+            return new Response("unavailable", { status: 503 });
+          },
+          retryDelaysMs: [100, 200],
+          maxRetries: 4,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      /HTTP 503/,
+    );
+    assert.equal(attempts, 5);
+    assert.deepEqual(sleeps, [100, 200, 200, 200]);
+  });
+
+  it("bootstrap.mjs は 400 行以下であり、空の catch ブロックを含まない", () => {
+    const source = readFileSync(path.join(here, "bootstrap.mjs"), "utf8");
+    const lineCount = source.trimEnd().split("\n").length;
+    assert.ok(
+      lineCount <= 400,
+      `aislop/bootstrap.mjs が 400 行を超えている（現在 ${lineCount} 行）`,
+    );
+    assert.doesNotMatch(
+      source,
+      /catch(?:\s*\([^)]*\))?\s*\{\s*\}/,
+      "aislop/bootstrap.mjs に空の catch ブロックが残っている（eslint/no-empty 違反）",
+    );
+  });
+
+  it("リトライ時に console.error へ 1 行ログを出し、console.error が例外を投げても続行する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const logs = [];
+    const originalError = console.error;
+    let attempts = 0;
+    console.error = (...args) => {
+      logs.push(args.join(" "));
+      if (logs.length === 2) throw new Error("stderr broken");
+    };
+    t.after(() => {
+      console.error = originalError;
+    });
+    const fetchImpl = async () => {
+      attempts += 1;
+      if (attempts <= 2) return new Response("unavailable", { status: 503 });
+      return okResponse();
+    };
+    const cachePath = await fetchCanonicalFile(
+      ref,
+      fileName,
+      expectedHash,
+      cacheDir,
+      60_000,
+      {
+        fetchImpl,
+        sleep: async () => {},
+      },
+    );
+    assert.equal(attempts, 3);
+    assert.equal(logs.length, 2);
+    assert.match(logs[0], /再試行 \(1\/3, 1000ms 後\): HTTP 503/);
+    assert.match(logs[1], /再試行 \(2\/3, 2000ms 後\): HTTP 503/);
+    assert.deepEqual(readFileSync(cachePath), bodyBytes);
   });
 });

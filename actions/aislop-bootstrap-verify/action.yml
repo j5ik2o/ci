@@ -12,6 +12,8 @@ runs:
       env:
         NODE_OPTIONS: ""
         BASH_ENV: ""
+        AISLOP_VERIFY_ACTION_REPOSITORY: ${{ github.action_repository }}
+        AISLOP_VERIFY_ACTION_REF: ${{ github.action_ref }}
       run: |
         status=0
         node "$GITHUB_ACTION_PATH/../../aislop/verify-bootstrap.mjs" "$GITHUB_WORKSPACE" || status=$?

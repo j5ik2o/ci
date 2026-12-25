@@ -1024,15 +1024,15 @@ describe("正本取得の一時障害リトライ", () => {
     );
     assert.equal(attempts, 2);
     assert.equal(cancelled, 1);
-    assert.deepEqual(sleeps, [1_000]);
+    assert.deepEqual(sleeps, [2_000]);
     assert.equal(cachePath, path.join(cacheDir, fileName));
     assert.deepEqual(readFileSync(cachePath), bodyBytes);
   });
 
-  it("HTTP 429 → 500 → 599 → 200 で 4 試行目に回復する", async (t) => {
+  it("HTTP 429 → 500 → 502 → 503 → 599 → 200 で 6 試行目に回復する（合計待機 60 秒）", async (t) => {
     const cacheDir = makeTempCache(t);
     const sleeps = [];
-    const statuses = [429, 500, 599, 200];
+    const statuses = [429, 500, 502, 503, 599, 200];
     let attempts = 0;
     const fetchImpl = async () => {
       const status = statuses[attempts];
@@ -1052,8 +1052,8 @@ describe("正本取得の一時障害リトライ", () => {
         },
       },
     );
-    assert.equal(attempts, 4);
-    assert.deepEqual(sleeps, [1_000, 2_000, 4_000]);
+    assert.equal(attempts, 6);
+    assert.deepEqual(sleeps, [2_000, 4_000, 8_000, 16_000, 30_000]);
     assert.deepEqual(readFileSync(cachePath), bodyBytes);
   });
 
@@ -1122,12 +1122,12 @@ describe("正本取得の一時障害リトライ", () => {
         },
       );
       assert.equal(counter.n, 2, label);
-      assert.deepEqual(sleeps, [1_000], label);
+      assert.deepEqual(sleeps, [2_000], label);
       assert.deepEqual(readFileSync(cachePath), bodyBytes, label);
     }
   });
 
-  it("503 連続でリトライ上限を超過すると 4 試行でエラーになる", async (t) => {
+  it("503 連続でリトライ上限を超過すると 6 試行でエラーになる", async (t) => {
     const cacheDir = makeTempCache(t);
     const sleeps = [];
     let attempts = 0;
@@ -1145,8 +1145,8 @@ describe("正本取得の一時障害リトライ", () => {
         }),
       /HTTP 503/,
     );
-    assert.equal(attempts, 4);
-    assert.deepEqual(sleeps, [1_000, 2_000, 4_000]);
+    assert.equal(attempts, 6);
+    assert.deepEqual(sleeps, [2_000, 4_000, 8_000, 16_000, 30_000]);
     assert.equal(existsSync(path.join(cacheDir, fileName)), false);
   });
 
@@ -1193,14 +1193,14 @@ describe("正本取得の一時障害リトライ", () => {
       assert.ok(signals[0] instanceof AbortSignal, label);
       assert.ok(signals[1] instanceof AbortSignal, label);
       assert.notEqual(signals[0], signals[1], `${label}: 毎回新しい AbortSignal`);
-      assert.deepEqual(sleeps, [1_000], label);
+      assert.deepEqual(sleeps, [2_000], label);
     }
   });
 
   it("残り予算（remainingBudgetMs）が不足すると待機せずリトライを打ち切る", async (t) => {
     for (const [label, remainingAfterFirst] of [
       ["delayMs > remaining (500ms 残り)", 500],
-      ["delayMs === remaining (1000ms 残り)", 1_000],
+      ["delayMs === remaining (2000ms 残り)", 2_000],
       ["remaining <= 0 (0ms 残り)", 0],
     ]) {
       const cacheDir = makeTempCache(t);
@@ -1461,13 +1461,13 @@ describe("正本取得の一時障害リトライ", () => {
         now: () => currentTime,
         sleep: async (ms) => {
           sleeps.push(ms);
-          currentTime += ms; // 1_000ms 待機 -> 残り 1_500ms
+          currentTime += ms; // 2_000ms 待機 -> 残り 500ms
         },
       },
     );
     assert.equal(attempts, 2);
-    assert.deepEqual(sleeps, [1_000]);
-    assert.deepEqual(observedTimeouts, [3_000, 1_500]);
+    assert.deepEqual(sleeps, [2_000]);
+    assert.deepEqual(observedTimeouts, [3_000, 500]);
     assert.deepEqual(readFileSync(cachePath), bodyBytes);
   });
 
@@ -1649,7 +1649,7 @@ describe("正本取得の一時障害リトライ", () => {
   it("response.body.cancel() が reject しても元の HTTP エラーが隠されない", async (t) => {
     for (const [status, expectedAttempts] of [
       [404, 1],
-      [503, 4],
+      [503, 6],
     ]) {
       const cacheDir = makeTempCache(t);
       let attempts = 0;
@@ -1746,8 +1746,8 @@ describe("正本取得の一時障害リトライ", () => {
     );
     assert.equal(attempts, 3);
     assert.equal(logs.length, 2);
-    assert.match(logs[0], /再試行 \(1\/3, 1000ms 後\): HTTP 503/);
-    assert.match(logs[1], /再試行 \(2\/3, 2000ms 後\): HTTP 503/);
+    assert.match(logs[0], /再試行 \(1\/5, 2000ms 後\): HTTP 503/);
+    assert.match(logs[1], /再試行 \(2\/5, 4000ms 後\): HTTP 503/);
     assert.deepEqual(readFileSync(cachePath), bodyBytes);
   });
 });

@@ -7,34 +7,44 @@ const NAMES = ["bootstrap.mjs", "check-aislop.mjs", "check-aislop.test.mjs"];
 const MIN_VERSION = 6;
 const FETCH_TIMEOUT_MS = 60_000;
 const FETCH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+const MAX_ALLOWED_RETRIES = 5;
+const MAX_TIMEOUT_RETRIES = 1;
 const RAW_BASE = "https://raw.githubusercontent.com/j5ik2o/ci/refs/tags";
+
+const TIMEOUT_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+const TIMEOUT_ERROR_NAMES = new Set([
+  "TimeoutError",
+  "ConnectTimeoutError",
+  "HeadersTimeoutError",
+  "BodyTimeoutError",
+]);
 
 const RETRYABLE_ERROR_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
   "ECONNABORTED",
-  "ETIMEDOUT",
   "EPIPE",
   "ENOTFOUND",
   "EAI_AGAIN",
   "EHOSTUNREACH",
   "ENETUNREACH",
   "UND_ERR_SOCKET",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
   "UND_ERR_CLOSED",
   "UND_ERR_DESTROYED",
   "UND_ERR_ABORTED",
+  ...TIMEOUT_ERROR_CODES,
 ]);
 
 const RETRYABLE_ERROR_NAMES = new Set([
-  "TimeoutError",
   "AbortError",
   "SocketError",
-  "ConnectTimeoutError",
-  "HeadersTimeoutError",
-  "BodyTimeoutError",
+  ...TIMEOUT_ERROR_NAMES,
 ]);
 
 const NON_RETRYABLE_ERROR_CODES = new Set([
@@ -72,26 +82,55 @@ function isRedirectError(errors) {
   );
 }
 
-function isRetryableError(error) {
+function isTimeoutError(errors) {
+  return errors.some(
+    (item) =>
+      TIMEOUT_ERROR_NAMES.has(item.name) ||
+      (typeof item.code === "string" && TIMEOUT_ERROR_CODES.has(item.code)),
+  );
+}
+
+function classifyFetchError(error) {
   const errors = collectErrors(error);
-  if (errors.length === 0) return false;
-  if (isRedirectError(errors)) return false;
+  if (errors.length === 0) return { retryable: false, timeout: false };
+  if (isRedirectError(errors)) return { retryable: false, timeout: false };
   if (errors.some((item) => NON_RETRYABLE_ERROR_CODES.has(item.code))) {
-    return false;
+    return { retryable: false, timeout: false };
   }
   for (const item of errors) {
-    if (RETRYABLE_ERROR_NAMES.has(item.name)) return true;
+    if (RETRYABLE_ERROR_NAMES.has(item.name)) {
+      return { retryable: true, timeout: isTimeoutError(errors) };
+    }
     if (typeof item.code === "string" && RETRYABLE_ERROR_CODES.has(item.code)) {
-      return true;
+      return { retryable: true, timeout: isTimeoutError(errors) };
     }
   }
+  return { retryable: false, timeout: false };
+}
+
+function validateFetcherOptions({ retryDelaysMs, maxRetries, sleep }) {
   if (
-    error instanceof TypeError &&
-    (error.message === "fetch failed" || error.message === "terminated")
+    !Array.isArray(retryDelaysMs) ||
+    !retryDelaysMs.every(
+      (ms) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0,
+    )
   ) {
-    return true;
+    throw new RangeError(
+      "retryDelaysMs は有限な非負数の配列でなければならない",
+    );
   }
-  return false;
+  if (
+    !Number.isInteger(maxRetries) ||
+    maxRetries < 0 ||
+    maxRetries > MAX_ALLOWED_RETRIES
+  ) {
+    throw new RangeError(
+      `maxRetries は 0 以上 ${MAX_ALLOWED_RETRIES} 以下の整数でなければならない`,
+    );
+  }
+  if (typeof sleep !== "function") {
+    throw new TypeError("sleep は関数でなければならない");
+  }
 }
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -114,19 +153,22 @@ export function canonicalFetcher(
   fetchImpl,
   {
     retryDelaysMs = FETCH_RETRY_DELAYS_MS,
-    maxRetries = retryDelaysMs.length,
+    maxRetries = Array.isArray(retryDelaysMs) ? retryDelaysMs.length : 0,
     sleep = defaultSleep,
   } = {},
 ) {
+  validateFetcherOptions({ retryDelaysMs, maxRetries, sleep });
+  const retries = maxRetries;
+  const maxTimeoutRetries = Math.min(retries, MAX_TIMEOUT_RETRIES);
   return async (url) => {
     if (typeof fetchImpl !== "function") {
       throw new VerifyError("fetch-failed", `取得に失敗 ${url}: fetch が無い`);
     }
-    const retries =
-      Number.isInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 0;
+    let timeoutRetries = 0;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       let response;
       let retryable = false;
+      let isTimeout = false;
       let failure;
       try {
         response = await fetchImpl(url, {
@@ -138,7 +180,9 @@ export function canonicalFetcher(
           "fetch-failed",
           `取得に失敗 ${url}: ${describe(error)}`,
         );
-        retryable = isRetryableError(error);
+        const classified = classifyFetchError(error);
+        retryable = classified.retryable;
+        isTimeout = classified.timeout;
       }
       if (!failure) {
         if (!response || typeof response.status !== "number") {
@@ -164,7 +208,9 @@ export function canonicalFetcher(
               "fetch-failed",
               `取得に失敗 ${url}: ${describe(error)}`,
             );
-            retryable = isRetryableError(error);
+            const classified = classifyFetchError(error);
+            retryable = classified.retryable;
+            isTimeout = classified.timeout;
           }
           if (!failure) {
             const buffer = Buffer.from(body);
@@ -178,11 +224,22 @@ export function canonicalFetcher(
           }
         }
       }
+      if (retryable && isTimeout) {
+        timeoutRetries += 1;
+        if (timeoutRetries > maxTimeoutRetries) {
+          retryable = false;
+        }
+      }
       if (!retryable || attempt === retries) {
         throw failure;
       }
       const delayMs =
         retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+      try {
+        console.error(
+          `取得を再試行 (${attempt + 1}/${retries}, ${delayMs}ms 後): ${failure.message}`,
+        );
+      } catch {}
       await sleep(delayMs);
     }
   };

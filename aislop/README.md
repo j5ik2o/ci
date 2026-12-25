@@ -422,10 +422,12 @@ The check runs these steps in order and stops at the first failure:
    with `redirect: "error"`. The `refs/tags/` form resolves only tags; a
    bare name would also resolve a branch of the same name. Each fetch has
    a 60 s timeout, rejects empty 0-byte bodies, uses no cache, and retries
-   only transient failures (HTTP 429, 5xx, and transient network, timeout,
-   or body-read errors) up to 3 times with exponential backoff (1 s, 2 s,
-   4 s); other 4xx statuses, redirect rejections, empty bodies, and
-   malformed responses fail immediately without retry.
+   only transient failures (HTTP 429, 5xx, and allowlisted transient
+   network, timeout, or body-read errors) up to 3 times (at most once for
+   timeout errors) with fixed exponential backoff (1 s, 2 s, 4 s);
+   `Retry-After` headers are not interpreted. Other 4xx statuses, redirect
+   rejections, empty bodies, and malformed responses fail immediately
+   without retry.
 6. The copy's SHA-256 equals the canonical `bootstrap.mjs`.
 7. Each of the three pin values equals the SHA-256 of its canonical file.
 

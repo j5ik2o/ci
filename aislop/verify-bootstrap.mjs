@@ -6,7 +6,132 @@ import { fileURLToPath } from "node:url";
 const NAMES = ["bootstrap.mjs", "check-aislop.mjs", "check-aislop.test.mjs"];
 const MIN_VERSION = 6;
 const FETCH_TIMEOUT_MS = 60_000;
+const FETCH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+const MAX_ALLOWED_RETRIES = 5;
+const MAX_TIMEOUT_RETRIES = 1;
 const RAW_BASE = "https://raw.githubusercontent.com/j5ik2o/ci/refs/tags";
+
+const TIMEOUT_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+const TIMEOUT_ERROR_NAMES = new Set([
+  "TimeoutError",
+  "ConnectTimeoutError",
+  "HeadersTimeoutError",
+  "BodyTimeoutError",
+]);
+
+const RETRYABLE_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
+  "UND_ERR_ABORTED",
+  ...TIMEOUT_ERROR_CODES,
+]);
+
+const RETRYABLE_ERROR_NAMES = new Set([
+  "AbortError",
+  "SocketError",
+  ...TIMEOUT_ERROR_NAMES,
+]);
+
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  "ERR_INVALID_URL",
+  "ERR_INVALID_ARG_TYPE",
+  "ERR_INVALID_ARG_VALUE",
+]);
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isRetryableStatus = (status) =>
+  status === 429 || (status >= 500 && status <= 599);
+
+function collectErrors(root) {
+  const result = [];
+  const queue = [root];
+  const seen = new Set();
+  while (queue.length > 0 && result.length < 32) {
+    const current = queue.shift();
+    if (!current || typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    result.push(current);
+    if (current.cause) queue.push(current.cause);
+    if (Array.isArray(current.errors)) {
+      for (const nested of current.errors) queue.push(nested);
+    }
+  }
+  return result;
+}
+
+function isRedirectError(errors) {
+  return errors.some(
+    (item) =>
+      typeof item.message === "string" && /\bredirect\b/i.test(item.message),
+  );
+}
+
+function isTimeoutError(errors) {
+  return errors.some(
+    (item) =>
+      TIMEOUT_ERROR_NAMES.has(item.name) ||
+      (typeof item.code === "string" && TIMEOUT_ERROR_CODES.has(item.code)),
+  );
+}
+
+function classifyFetchError(error) {
+  const errors = collectErrors(error);
+  if (errors.length === 0) return { retryable: false, timeout: false };
+  if (isRedirectError(errors)) return { retryable: false, timeout: false };
+  if (errors.some((item) => NON_RETRYABLE_ERROR_CODES.has(item.code))) {
+    return { retryable: false, timeout: false };
+  }
+  for (const item of errors) {
+    if (RETRYABLE_ERROR_NAMES.has(item.name)) {
+      return { retryable: true, timeout: isTimeoutError(errors) };
+    }
+    if (typeof item.code === "string" && RETRYABLE_ERROR_CODES.has(item.code)) {
+      return { retryable: true, timeout: isTimeoutError(errors) };
+    }
+  }
+  return { retryable: false, timeout: false };
+}
+
+function validateFetcherOptions({ retryDelaysMs, maxRetries, sleep }) {
+  if (
+    !Array.isArray(retryDelaysMs) ||
+    !retryDelaysMs.every(
+      (ms) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0,
+    )
+  ) {
+    throw new RangeError(
+      "retryDelaysMs は有限な非負数の配列でなければならない",
+    );
+  }
+  if (
+    !Number.isInteger(maxRetries) ||
+    maxRetries < 0 ||
+    maxRetries > MAX_ALLOWED_RETRIES
+  ) {
+    throw new RangeError(
+      `maxRetries は 0 以上 ${MAX_ALLOWED_RETRIES} 以下の整数でなければならない`,
+    );
+  }
+  if (typeof sleep !== "function") {
+    throw new TypeError("sleep は関数でなければならない");
+  }
+}
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -24,49 +149,99 @@ const describe = (error) => {
 
 const urlOf = (ref, name) => `${RAW_BASE}/${ref}/aislop/${name}`;
 
-function canonicalFetcher(fetchImpl) {
+export function canonicalFetcher(
+  fetchImpl,
+  {
+    retryDelaysMs = FETCH_RETRY_DELAYS_MS,
+    maxRetries = Array.isArray(retryDelaysMs) ? retryDelaysMs.length : 0,
+    sleep = defaultSleep,
+  } = {},
+) {
+  validateFetcherOptions({ retryDelaysMs, maxRetries, sleep });
+  const retries = maxRetries;
+  const maxTimeoutRetries = Math.min(retries, MAX_TIMEOUT_RETRIES);
   return async (url) => {
     if (typeof fetchImpl !== "function") {
       throw new VerifyError("fetch-failed", `取得に失敗 ${url}: fetch が無い`);
     }
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        redirect: "error",
-      });
-    } catch (error) {
-      throw new VerifyError(
-        "fetch-failed",
-        `取得に失敗 ${url}: ${describe(error)}`,
-      );
+    let timeoutRetries = 0;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      let response;
+      let retryable = false;
+      let isTimeout = false;
+      let failure;
+      try {
+        response = await fetchImpl(url, {
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          redirect: "error",
+        });
+      } catch (error) {
+        failure = new VerifyError(
+          "fetch-failed",
+          `取得に失敗 ${url}: ${describe(error)}`,
+        );
+        const classified = classifyFetchError(error);
+        retryable = classified.retryable;
+        isTimeout = classified.timeout;
+      }
+      if (!failure) {
+        if (!response || typeof response.status !== "number") {
+          throw new VerifyError("fetch-failed", `取得に失敗 ${url}: 応答が不正`);
+        }
+        if (response.status !== 200) {
+          try {
+            await response.body?.cancel?.();
+          } catch {}
+          failure = new VerifyError(
+            "fetch-failed",
+            `取得に失敗 ${url} HTTP ${response.status}`,
+          );
+          retryable = isRetryableStatus(response.status);
+        } else if (typeof response.arrayBuffer !== "function") {
+          throw new VerifyError("fetch-failed", `取得に失敗 ${url}: 応答が不正`);
+        } else {
+          let body;
+          try {
+            body = await response.arrayBuffer();
+          } catch (error) {
+            failure = new VerifyError(
+              "fetch-failed",
+              `取得に失敗 ${url}: ${describe(error)}`,
+            );
+            const classified = classifyFetchError(error);
+            retryable = classified.retryable;
+            isTimeout = classified.timeout;
+          }
+          if (!failure) {
+            const buffer = Buffer.from(body);
+            if (buffer.length === 0) {
+              throw new VerifyError(
+                "fetch-failed",
+                `取得に失敗 ${url}: 応答の本文が空`,
+              );
+            }
+            return buffer;
+          }
+        }
+      }
+      if (retryable && isTimeout) {
+        timeoutRetries += 1;
+        if (timeoutRetries > maxTimeoutRetries) {
+          retryable = false;
+        }
+      }
+      if (!retryable || attempt === retries) {
+        throw failure;
+      }
+      const delayMs =
+        retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+      try {
+        console.error(
+          `取得を再試行 (${attempt + 1}/${retries}, ${delayMs}ms 後): ${failure.message}`,
+        );
+      } catch {}
+      await sleep(delayMs);
     }
-    if (!response || typeof response.status !== "number") {
-      throw new VerifyError("fetch-failed", `取得に失敗 ${url}: 応答が不正`);
-    }
-    if (response.status !== 200) {
-      throw new VerifyError(
-        "fetch-failed",
-        `取得に失敗 ${url} HTTP ${response.status}`,
-      );
-    }
-    if (typeof response.arrayBuffer !== "function") {
-      throw new VerifyError("fetch-failed", `取得に失敗 ${url}: 応答が不正`);
-    }
-    let body;
-    try {
-      body = await response.arrayBuffer();
-    } catch (error) {
-      throw new VerifyError(
-        "fetch-failed",
-        `取得に失敗 ${url}: ${describe(error)}`,
-      );
-    }
-    const buffer = Buffer.from(body);
-    if (buffer.length === 0) {
-      throw new VerifyError("fetch-failed", `取得に失敗 ${url}: 応答の本文が空`);
-    }
-    return buffer;
   };
 }
 
@@ -93,7 +268,13 @@ function assertRegularFile(filePath) {
   }
 }
 
-export async function verifyBootstrapCopy({ root, fetchCanonical } = {}) {
+export async function verifyBootstrapCopy({
+  root,
+  fetchCanonical,
+  maxRetries,
+  retryDelaysMs,
+  sleep,
+} = {}) {
   if (typeof root !== "string" || root === "") {
     throw new VerifyError("missing-file", "照合するルートが無い");
   }
@@ -167,7 +348,9 @@ export async function verifyBootstrapCopy({ root, fetchCanonical } = {}) {
       `pin.files["${name}"] が64桁の小文字の16進数でない: ${JSON.stringify(value)}`,
     );
   }
-  const fetcher = fetchCanonical ?? canonicalFetcher(globalThis.fetch);
+  const fetcher =
+    fetchCanonical ??
+    canonicalFetcher(globalThis.fetch, { maxRetries, retryDelaysMs, sleep });
   const hashes = {};
   for (const name of NAMES) {
     const url = urlOf(ref, name);
@@ -203,12 +386,22 @@ function writeReason(reason) {
   appendFileSync(output, `reason=${reason}\n`, "utf8");
 }
 
-export async function runCli({ root, fetchImpl } = {}) {
+export async function runCli({
+  root,
+  fetchImpl,
+  maxRetries,
+  retryDelaysMs,
+  sleep,
+} = {}) {
   let result;
   try {
     result = await verifyBootstrapCopy({
       root,
-      fetchCanonical: canonicalFetcher(fetchImpl ?? globalThis.fetch),
+      fetchCanonical: canonicalFetcher(fetchImpl ?? globalThis.fetch, {
+        maxRetries,
+        retryDelaysMs,
+        sleep,
+      }),
     });
   } catch (error) {
     const reason =

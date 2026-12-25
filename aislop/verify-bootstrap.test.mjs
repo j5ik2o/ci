@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import http from "node:http";
 import {
   existsSync,
   mkdirSync,
@@ -187,14 +188,19 @@ async function isolated(env, body) {
 }
 
 /** runCli を呼び、終了コードと、$GITHUB_OUTPUT の reason の行と、出力を返す。 */
-async function run(t, root, fetchImpl) {
+async function run(t, root, fetchImpl, options = {}) {
   const outputPath = path.join(tempDir(t), "github-output");
   writeFileSync(outputPath, "");
   const { value: code, log } = await isolated(
     { GITHUB_OUTPUT: outputPath },
     async () => {
       const { runCli } = await load();
-      return await runCli({ root, fetchImpl });
+      return await runCli({
+        root,
+        fetchImpl,
+        sleep: async () => {},
+        ...options,
+      });
     },
   );
   return { code, reasons: reasonLines(outputPath), log };
@@ -641,6 +647,7 @@ describe("取得の既定の実装", () => {
       });
       const result = await run(t, makeCaller(t), fake.fetchImpl);
       assertRed(result, "fetch-failed", `HTTP ${status}`);
+      assert.equal(fake.calls.length, 1, `HTTP ${status}: リトライしない`);
     }
   });
 
@@ -711,21 +718,430 @@ describe("取得の既定の実装", () => {
     assertRed(await run(t, makeCaller(t), fake.fetchImpl), "fetch-failed");
   });
 
-  it("失敗した取得は再試行しない", async (t) => {
-    const failed = new Set();
+  it("一時的な HTTP 503 はリトライして 200 で回復する（試行 2 回）", async (t) => {
+    const targetUrl = urlOf(REF, "check-aislop.mjs");
+    let targetAttempts = 0;
+    const sleeps = [];
     const fake = fakeFetch({
       intercept: (url) => {
-        if (failed.has(url)) return undefined;
-        failed.add(url);
-        return new Response("unavailable", { status: 503 });
+        if (url !== targetUrl) return undefined;
+        targetAttempts += 1;
+        if (targetAttempts === 1) {
+          return new Response("unavailable", { status: 503 });
+        }
+        return undefined;
       },
     });
-    assertRed(await run(t, makeCaller(t), fake.fetchImpl), "fetch-failed");
-    assert.equal(
-      new Set(fake.calls).size,
-      fake.calls.length,
-      `同じ URL を2回呼んだ: ${fake.calls.join(" ")}`,
+    const result = await run(t, makeCaller(t), fake.fetchImpl, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assertGreen(result);
+    assert.equal(targetAttempts, 2);
+    assert.deepEqual(sleeps, [1_000]);
+    assertPrints(result, "取得を再試行 (1/3, 1000ms 後)", targetUrl, "HTTP 503");
+  });
+
+  it("HTTP 429 → 502 → 200 で回復する（試行 3 回）", async (t) => {
+    const targetUrl = urlOf(REF, "bootstrap.mjs");
+    let targetAttempts = 0;
+    const sleeps = [];
+    const fake = fakeFetch({
+      intercept: (url) => {
+        if (url !== targetUrl) return undefined;
+        targetAttempts += 1;
+        if (targetAttempts === 1) return new Response("rate limited", { status: 429 });
+        if (targetAttempts === 2) return new Response("bad gateway", { status: 502 });
+        return undefined;
+      },
+    });
+    const result = await run(t, makeCaller(t), fake.fetchImpl, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assertGreen(result);
+    assert.equal(targetAttempts, 3);
+    assert.deepEqual(sleeps, [1_000, 2_000]);
+  });
+
+  it("一時的なネットワーク例外・タイムアウト例外・本文読み取り中断はリトライして 200 で回復する", async (t) => {
+    const targetUrl = urlOf(REF, "check-aislop.mjs");
+    const cases = [
+      [
+        "TimeoutError",
+        () => {
+          throw new DOMException("timed out", "TimeoutError");
+        },
+      ],
+      [
+        "AbortError",
+        () => {
+          throw new DOMException("aborted", "AbortError");
+        },
+      ],
+      [
+        "ECONNRESET",
+        () => {
+          const cause = Object.assign(new Error("read ECONNRESET"), {
+            code: "ECONNRESET",
+          });
+          throw new TypeError("fetch failed", { cause });
+        },
+      ],
+      [
+        "UND_ERR_SOCKET",
+        () => {
+          const cause = Object.assign(new Error("other side closed"), {
+            name: "SocketError",
+            code: "UND_ERR_SOCKET",
+          });
+          throw new TypeError("fetch failed", { cause });
+        },
+      ],
+      [
+        "本文ストリーム切断",
+        () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                const cause = Object.assign(new Error("other side closed"), {
+                  name: "SocketError",
+                  code: "UND_ERR_SOCKET",
+                });
+                controller.error(new TypeError("terminated", { cause }));
+              },
+            }),
+            { status: 200 },
+          ),
+      ],
+    ];
+    for (const [label, failOnce] of cases) {
+      let targetAttempts = 0;
+      const sleeps = [];
+      const fake = fakeFetch({
+        intercept: (url) => {
+          if (url !== targetUrl) return undefined;
+          targetAttempts += 1;
+          if (targetAttempts === 1) return failOnce();
+          return undefined;
+        },
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      assertGreen(result, label);
+      assert.equal(targetAttempts, 2, `${label}: 試行回数`);
+      assert.deepEqual(sleeps, [1_000], `${label}: 待機時間`);
+    }
+  });
+
+  it("503 連続でリトライ上限を超過すると fetch-failed で失敗する（試行回数 = 1 + maxRetries）", async (t) => {
+    const targetUrl = urlOf(REF, "bootstrap.mjs");
+    const sleeps = [];
+    const fake = fakeFetch({
+      intercept: (url) =>
+        url === targetUrl
+          ? new Response("unavailable", { status: 503 })
+          : undefined,
+    });
+    const result = await run(t, makeCaller(t), fake.fetchImpl, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assertRed(result, "fetch-failed");
+    assert.equal(fake.calls.length, 4);
+    assert.deepEqual(sleeps, [1_000, 2_000, 4_000]);
+
+    const customSleeps = [];
+    const customFake = fakeFetch({
+      intercept: (url) =>
+        url === targetUrl
+          ? new Response("unavailable", { status: 503 })
+          : undefined,
+    });
+    const customResult = await run(t, makeCaller(t), customFake.fetchImpl, {
+      maxRetries: 2,
+      retryDelaysMs: [10, 20],
+      sleep: async (ms) => {
+        customSleeps.push(ms);
+      },
+    });
+    assertRed(customResult, "fetch-failed");
+    assert.equal(customFake.calls.length, 3);
+    assert.deepEqual(customSleeps, [10, 20]);
+  });
+
+  it("HTTP 404 および 429 以外の 4xx はリトライせず 1 回で即 fetch-failed にする", async (t) => {
+    for (const status of [400, 401, 403, 404]) {
+      const sleeps = [];
+      const fake = fakeFetch({
+        intercept: () => new Response("client error", { status }),
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      assertRed(result, "fetch-failed", `HTTP ${status}`);
+      assert.equal(fake.calls.length, 1, `HTTP ${status}: リトライしない`);
+      assert.deepEqual(sleeps, [], `HTTP ${status}: 待機しない`);
+    }
+  });
+
+  it("本文が空（0 バイト）の HTTP 200 はリトライせず 1 回で即 fetch-failed にする", async (t) => {
+    const sleeps = [];
+    const fake = fakeFetch({
+      intercept: () => new Response("", { status: 200 }),
+    });
+    const result = await run(t, makeCaller(t), fake.fetchImpl, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assertRed(result, "fetch-failed");
+    assert.equal(fake.calls.length, 1);
+    assert.deepEqual(sleeps, []);
+  });
+
+  it("不正な応答（null・status 欠如・arrayBuffer 欠如）はリトライせず 1 回で即 fetch-failed にする", async (t) => {
+    for (const [label, value] of [
+      ["null", null],
+      ["空オブジェクト", {}],
+      ["arrayBuffer 欠如", { status: 200 }],
+    ]) {
+      const sleeps = [];
+      const fake = fakeFetch({ intercept: () => value });
+      const result = await run(t, makeCaller(t), fake.fetchImpl, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      assertRed(result, "fetch-failed", label);
+      assert.equal(fake.calls.length, 1, `${label}: リトライしない`);
+      assert.deepEqual(sleeps, [], `${label}: 待機しない`);
+    }
+  });
+
+  it("5xx 境界（500・599 はリトライして回復、600 はリトライせず 1 回で即失敗）", async (t) => {
+    const targetUrl = urlOf(REF, "check-aislop.mjs");
+    for (const status of [500, 599]) {
+      let targetAttempts = 0;
+      const sleeps = [];
+      const fake = fakeFetch({
+        intercept: (url) => {
+          if (url !== targetUrl) return undefined;
+          targetAttempts += 1;
+          if (targetAttempts === 1) {
+            return {
+              status,
+              body: { cancel: async () => {} },
+            };
+          }
+          return undefined;
+        },
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      assertGreen(result, `HTTP ${status}`);
+      assert.equal(targetAttempts, 2, `HTTP ${status}: 試行回数`);
+      assert.deepEqual(sleeps, [1_000], `HTTP ${status}: 待機時間`);
+    }
+
+    const sleeps600 = [];
+    const fake600 = fakeFetch({
+      intercept: () => ({ status: 600, body: { cancel: async () => {} } }),
+    });
+    const result600 = await run(t, makeCaller(t), fake600.fetchImpl, {
+      sleep: async (ms) => {
+        sleeps600.push(ms);
+      },
+    });
+    assertRed(result600, "fetch-failed", "HTTP 600");
+    assert.equal(fake600.calls.length, 1);
+    assert.deepEqual(sleeps600, []);
+  });
+
+  it("リトライ対象の非 200 応答では body.cancel() を呼ぶ", async (t) => {
+    const targetUrl = urlOf(REF, "bootstrap.mjs");
+    let attempts = 0;
+    let cancelCalls = 0;
+    const fake = fakeFetch({
+      intercept: (url) => {
+        if (url !== targetUrl) return undefined;
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            status: 503,
+            body: {
+              cancel: async () => {
+                cancelCalls += 1;
+              },
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+    assertGreen(await run(t, makeCaller(t), fake.fetchImpl));
+    assert.equal(attempts, 2);
+    assert.equal(cancelCalls, 1);
+  });
+
+  it("非一時的エラー（証明書・HTTP 解析・cause 無し TypeError）はリトライせず 1 回で即 fetch-failed にする", async (t) => {
+    const cases = [
+      [
+        "自己署名証明書",
+        () =>
+          new TypeError("fetch failed", {
+            cause: Object.assign(new Error("self-signed certificate"), {
+              code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+            }),
+          }),
+      ],
+      [
+        "HTTP 解析失敗",
+        () =>
+          new TypeError("fetch failed", {
+            cause: Object.assign(new Error("Parse Error"), {
+              name: "HTTPParserError",
+              code: "HPE_INVALID_CONSTANT",
+            }),
+          }),
+      ],
+      ["cause 無し TypeError", () => new TypeError("fetch failed")],
+    ];
+    for (const [label, makeError] of cases) {
+      const sleeps = [];
+      const fake = fakeFetch({
+        intercept: () => {
+          throw makeError();
+        },
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      assertRed(result, "fetch-failed", label);
+      assert.equal(fake.calls.length, 1, `${label}: リトライしない`);
+      assert.deepEqual(sleeps, [], `${label}: 待機しない`);
+    }
+  });
+
+  it("タイムアウト系エラーはリトライ時に新しい AbortSignal を渡し、最大 1 回リトライで打ち切る", async (t) => {
+    const targetUrl = urlOf(REF, "check-aislop.mjs");
+    const observedSignals = [];
+    const sleeps = [];
+    const fake = fakeFetch({
+      intercept: (url, init) => {
+        if (url !== targetUrl) return undefined;
+        observedSignals.push(init?.signal);
+        throw new DOMException("timed out", "TimeoutError");
+      },
+    });
+    const result = await run(t, makeCaller(t), fake.fetchImpl, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assertRed(result, "fetch-failed");
+    assert.equal(observedSignals.length, 2);
+    assert.ok(observedSignals[0] instanceof AbortSignal);
+    assert.ok(observedSignals[1] instanceof AbortSignal);
+    assert.notEqual(observedSignals[0], observedSignals[1]);
+    assert.deepEqual(sleeps, [1_000]);
+  });
+
+  it("canonicalFetcher の注入オプションが不正な場合は入口で例外を投げる", async () => {
+    const { canonicalFetcher } = await load();
+    const dummyFetch = async () => new Response("ok", { status: 200 });
+    for (const badMax of [-1, 1.5, 6, Number.NaN, "2"]) {
+      assert.throws(
+        () => canonicalFetcher(dummyFetch, { maxRetries: badMax }),
+        RangeError,
+      );
+    }
+    for (const badDelays of ["1000", [-1], [Number.POSITIVE_INFINITY], [null]]) {
+      assert.throws(
+        () => canonicalFetcher(dummyFetch, { retryDelaysMs: badDelays }),
+        RangeError,
+      );
+    }
+    for (const badSleep of [null, 123, "noop"]) {
+      assert.throws(
+        () => canonicalFetcher(dummyFetch, { sleep: badSleep }),
+        TypeError,
+      );
+    }
+  });
+
+  it("リダイレクト拒否（再現例外・実 fetch の 302 応答）はリトライせず 1 回で即 fetch-failed にする", async (t) => {
+    for (const [label, makeError] of [
+      [
+        "undici 再現例外",
+        () =>
+          new TypeError("fetch failed", {
+            cause: new Error("unexpected redirect"),
+          }),
+      ],
+      [
+        "redirect mode 例外",
+        () => new TypeError("redirect mode is set to error"),
+      ],
+    ]) {
+      const sleeps = [];
+      const fake = fakeFetch({
+        intercept: () => {
+          throw makeError();
+        },
+      });
+      const result = await run(t, makeCaller(t), fake.fetchImpl, {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      assertRed(result, "fetch-failed", label);
+      assert.equal(fake.calls.length, 1, `${label}: リトライしない`);
+      assert.deepEqual(sleeps, [], `${label}: 待機しない`);
+    }
+
+    let serverHits = 0;
+    const server = http.createServer((_req, res) => {
+      serverHits += 1;
+      res.writeHead(302, { Location: "/elsewhere" });
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(() => resolve())));
+    const { port } = server.address();
+    const realFetch = globalThis.fetch;
+    const calls = [];
+    const sleeps = [];
+    const result = await run(
+      t,
+      makeCaller(t),
+      (url, init) => {
+        calls.push(url);
+        return realFetch(`http://127.0.0.1:${port}/redirect`, init);
+      },
+      {
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      },
     );
+    assertRed(result, "fetch-failed", "実 fetch の 302 応答");
+    assert.equal(calls.length, 1);
+    assert.equal(serverHits, 1);
+    assert.deepEqual(sleeps, []);
   });
 
   it("結果を持ち越さず、毎回3つの正本を取り直す", async (t) => {
@@ -778,7 +1194,9 @@ describe("取得の既定の実装", () => {
             : undefined,
       });
       let settled;
-      const pending = run(t, makeCaller(t), fake.fetchImpl).then(
+      const pending = run(t, makeCaller(t), fake.fetchImpl, {
+        maxRetries: 0,
+      }).then(
         (result) => {
           settled = { result };
         },
@@ -934,7 +1352,7 @@ describe("CLI を子プロセスで流す", () => {
   });
 
   it("取得の HTTP の失敗は 1", (t) => {
-    const result = runChild(t, makeCaller(t), { status: 503 });
+    const result = runChild(t, makeCaller(t), { status: 404 });
     assertRed(result, "fetch-failed");
   });
 

@@ -18,7 +18,7 @@ export const RUN_TIMEOUT_MS = 660_000;
 export const FETCH_TIMEOUT_MS = 60_000;
 export const TREE_KILL_GRACE_MS = 10_000;
 const GROUP_POLL_MS = 100;
-const FETCH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+const FETCH_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
 const MAX_ALLOWED_RETRIES = 5;
 const MAX_TIMEOUT_RETRIES = 1;
 const sha256 = (buffer) => createHash("sha256").update(buffer).digest("hex");

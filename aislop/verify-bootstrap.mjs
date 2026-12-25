@@ -4,9 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const NAMES = ["bootstrap.mjs", "check-aislop.mjs", "check-aislop.test.mjs"];
+const CANONICAL_REPOSITORY = "j5ik2o/ci";
+const DEFAULT_CANONICAL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const MIN_VERSION = 6;
 const FETCH_TIMEOUT_MS = 60_000;
-const FETCH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+const FETCH_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
 const MAX_ALLOWED_RETRIES = 5;
 const MAX_TIMEOUT_RETRIES = 1;
 const RAW_BASE = "https://raw.githubusercontent.com/j5ik2o/ci/refs/tags";
@@ -268,12 +270,121 @@ function assertRegularFile(filePath) {
   }
 }
 
+function isInsideOrSame(parentRealPath, targetRealPath) {
+  const rel = path.relative(parentRealPath, targetRealPath);
+  return (
+    rel === "" ||
+    (!rel.startsWith(`..${path.sep}`) &&
+      rel !== ".." &&
+      !path.isAbsolute(rel))
+  );
+}
+
+function readLocalCanonicalHashes(root, canonicalDir) {
+  if (typeof canonicalDir !== "string" || canonicalDir === "") {
+    throw new VerifyError(
+      "canonical-invalid",
+      "ローカル正本ディレクトリが指定されていない",
+    );
+  }
+  let realRoot;
+  let realCanonicalDir;
+  try {
+    realRoot = realpathSync.native(root);
+    realCanonicalDir = realpathSync.native(canonicalDir);
+  } catch (error) {
+    throw new VerifyError(
+      "canonical-invalid",
+      `ローカル正本ディレクトリを解決できない: ${describe(error)}`,
+    );
+  }
+  let dirStat;
+  try {
+    dirStat = lstatSync(realCanonicalDir);
+  } catch (error) {
+    throw new VerifyError(
+      "canonical-invalid",
+      `ローカル正本ディレクトリを確認できない: ${describe(error)}`,
+    );
+  }
+  if (!dirStat.isDirectory()) {
+    throw new VerifyError(
+      "canonical-invalid",
+      `ローカル正本パスがディレクトリでない: ${realCanonicalDir}`,
+    );
+  }
+  if (isInsideOrSame(realRoot, realCanonicalDir)) {
+    throw new VerifyError(
+      "canonical-invalid",
+      `ローカル正本ディレクトリがワークスペースと同一または配下にある: ${realCanonicalDir}`,
+    );
+  }
+  const hashes = {};
+  for (const name of NAMES) {
+    const filePath = path.join(realCanonicalDir, name);
+    let stat;
+    try {
+      stat = lstatSync(filePath);
+    } catch {
+      throw new VerifyError(
+        "canonical-invalid",
+        `ローカル正本ファイルが無い: ${filePath}`,
+      );
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new VerifyError(
+        "canonical-invalid",
+        `ローカル正本ファイルが通常ファイルでない: ${filePath}`,
+      );
+    }
+    let realFilePath;
+    try {
+      realFilePath = realpathSync.native(filePath);
+    } catch (error) {
+      throw new VerifyError(
+        "canonical-invalid",
+        `ローカル正本ファイルの実体パスを解決できない: ${describe(error)}`,
+      );
+    }
+    if (
+      path.dirname(realFilePath) !== realCanonicalDir ||
+      path.basename(realFilePath) !== name ||
+      isInsideOrSame(realRoot, realFilePath)
+    ) {
+      throw new VerifyError(
+        "canonical-invalid",
+        `ローカル正本ファイルの実体パスが正本ディレクトリ直下にない: ${realFilePath}`,
+      );
+    }
+    let bytes;
+    try {
+      bytes = readFileSync(realFilePath);
+    } catch (error) {
+      throw new VerifyError(
+        "canonical-invalid",
+        `ローカル正本ファイルを読めない: ${describe(error)}`,
+      );
+    }
+    if (bytes.length === 0) {
+      throw new VerifyError(
+        "canonical-invalid",
+        `ローカル正本ファイルが空: ${realFilePath}`,
+      );
+    }
+    hashes[name] = sha256(bytes);
+  }
+  return hashes;
+}
+
 export async function verifyBootstrapCopy({
   root,
   fetchCanonical,
   maxRetries,
   retryDelaysMs,
   sleep,
+  actionRepository,
+  actionRef,
+  canonicalDir = DEFAULT_CANONICAL_DIR,
 } = {}) {
   if (typeof root !== "string" || root === "") {
     throw new VerifyError("missing-file", "照合するルートが無い");
@@ -348,19 +459,26 @@ export async function verifyBootstrapCopy({
       `pin.files["${name}"] が64桁の小文字の16進数でない: ${JSON.stringify(value)}`,
     );
   }
-  const fetcher =
-    fetchCanonical ??
-    canonicalFetcher(globalThis.fetch, { maxRetries, retryDelaysMs, sleep });
-  const hashes = {};
-  for (const name of NAMES) {
-    const url = urlOf(ref, name);
-    let bytes;
-    if (fetchCanonical) {
-      bytes = toBuffer(await fetcher(url));
-    } else {
-      bytes = await fetcher(url);
+  const useLocalCanonical =
+    actionRepository === CANONICAL_REPOSITORY && actionRef === ref;
+  let hashes;
+  if (useLocalCanonical) {
+    hashes = readLocalCanonicalHashes(root, canonicalDir);
+  } else {
+    const fetcher =
+      fetchCanonical ??
+      canonicalFetcher(globalThis.fetch, { maxRetries, retryDelaysMs, sleep });
+    hashes = {};
+    for (const name of NAMES) {
+      const url = urlOf(ref, name);
+      let bytes;
+      if (fetchCanonical) {
+        bytes = toBuffer(await fetcher(url));
+      } else {
+        bytes = await fetcher(url);
+      }
+      hashes[name] = sha256(bytes);
     }
-    hashes[name] = sha256(bytes);
   }
   const copyHash = sha256(readFileSync(copyPath));
   if (copyHash !== hashes["bootstrap.mjs"]) {
@@ -392,6 +510,9 @@ export async function runCli({
   maxRetries,
   retryDelaysMs,
   sleep,
+  actionRepository = process.env.AISLOP_VERIFY_ACTION_REPOSITORY,
+  actionRef = process.env.AISLOP_VERIFY_ACTION_REF,
+  canonicalDir,
 } = {}) {
   let result;
   try {
@@ -402,6 +523,9 @@ export async function runCli({
         retryDelaysMs,
         sleep,
       }),
+      actionRepository,
+      actionRef,
+      canonicalDir,
     });
   } catch (error) {
     const reason =

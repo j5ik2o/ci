@@ -417,17 +417,34 @@ The check runs these steps in order and stops at the first failure:
 4. `pin.files` is an object with exactly the keys `bootstrap.mjs`,
    `check-aislop.mjs`, and `check-aislop.test.mjs`, each a 64-digit
    lowercase hex SHA-256.
-5. The three canonical files are fetched from
-   `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<name>`
-   with `redirect: "error"`. The `refs/tags/` form resolves only tags; a
-   bare name would also resolve a branch of the same name. Each fetch has
-   a 60 s timeout, rejects empty 0-byte bodies, uses no cache, and retries
-   only transient failures (HTTP 429, 5xx, and allowlisted transient
-   network, timeout, or body-read errors) up to 3 times (at most once for
-   timeout errors) with fixed exponential backoff (1 s, 2 s, 4 s);
-   `Retry-After` headers are not interpreted. Other 4xx statuses, redirect
-   rejections, empty bodies, and malformed responses fail immediately
-   without retry.
+5. The three canonical files are loaded as follows:
+   - **Local canonical fast path (tag match)**: When invoked through
+     `actions/aislop-bootstrap-verify` with
+     `github.action_repository === "j5ik2o/ci"` and
+     `github.action_ref === pin.ref` (passed explicitly via step `env:`
+     so earlier steps cannot spoof them through `$GITHUB_ENV`), the
+     verifier reads `bootstrap.mjs`, `check-aislop.mjs`, and
+     `check-aislop.test.mjs` directly from the action's own `aislop/`
+     directory without network access. Before reading, it verifies
+     fail-closed that the canonical directory resolves (`realpath`) outside
+     `$GITHUB_WORKSPACE`, and that all three files are non-empty regular
+     files (not symbolic links) directly inside that canonical directory.
+     If these local checks fail while repository and ref match, verification
+     fails immediately with `reason=canonical-invalid` and never falls back
+     to the network. This fast path relies on `j5ik2o/ci` never creating a
+     branch with the same name as a release tag `aislop-check-vN`.
+   - **Network fallback (tag mismatch or direct CLI)**: Otherwise, the three
+     canonical files are fetched from
+     `https://raw.githubusercontent.com/j5ik2o/ci/refs/tags/<pin.ref>/aislop/<name>`
+     with `redirect: "error"`. The `refs/tags/` form resolves only tags; a
+     bare name would also resolve a branch of the same name. Each fetch has
+     a 60 s timeout, rejects empty 0-byte bodies, uses no cache, and retries
+     only transient failures (HTTP 429, 5xx, and allowlisted transient
+     network, timeout, or body-read errors) up to 5 times (at most once for
+     timeout errors) with fixed backoff (2 s, 4 s, 8 s, 16 s, 30 s; 60 s
+     total wait); `Retry-After` headers are not interpreted. Other 4xx
+     statuses, redirect rejections, empty bodies, and malformed responses
+     fail immediately without retry.
 6. The copy's SHA-256 equals the canonical `bootstrap.mjs`.
 7. Each of the three pin values equals the SHA-256 of its canonical file.
 
@@ -441,6 +458,7 @@ the output `reason`:
 | `ok` | Every step passed. |
 | `missing-file` | The copy or the pin is absent, is a symbolic link, or is not a regular file (for example a directory). |
 | `bad-pin` | The pin has a BOM, is not valid JSON, or is not an object; `ref` is absent, not a string, not of the tag form, contains whitespace, or is below v6; `files` is not an object, has a missing or unknown key, or has a value that is not 64 lowercase hex digits (uppercase hex gets a message asking for lowercase). |
+| `canonical-invalid` | The action repository (`j5ik2o/ci`) and ref matched `pin.ref`, but the local canonical directory could not be resolved outside `$GITHUB_WORKSPACE` or one of the three local canonical files was missing, a symbolic link, non-regular, or empty (fail-closed; no network fallback). |
 | `fetch-failed` | A fetch returned any status other than 200 (other 2xx included), returned an empty 0-byte body, attempted a redirect, threw a network error, failed while reading the body, or took more than 60 s. An unexpected error, such as a file that cannot be read, is also reported as `fetch-failed`. |
 | `copy-mismatch` | The copy differs from the canonical `bootstrap.mjs`. The message shows both hashes. |
 | `pin-mismatch` | A pin value differs from its canonical file. The message names the key and shows both hashes. |
@@ -465,9 +483,12 @@ repository and run `node aislop/verify-bootstrap.mjs <caller root>`.
 
 The check makes tampering easier to see. It does not make it impossible.
 
-- The action's `verify` step sets `NODE_OPTIONS: ""` and `BASH_ENV: ""`
-  in step `env:` so workflow- or job-level environment variables cannot
-  inject preload hooks into the verification step.
+- The action's `verify` step sets `NODE_OPTIONS: ""`, `BASH_ENV: ""`,
+  `AISLOP_VERIFY_ACTION_REPOSITORY: ${{ github.action_repository }}`, and
+  `AISLOP_VERIFY_ACTION_REF: ${{ github.action_ref }}` in step `env:` so
+  workflow-, job-, or `$GITHUB_ENV`-level environment variables cannot
+  inject preload hooks or spoof the action identity into the verification
+  step.
 - It proves only that the copy and pin at the workspace root equal the
   canonical files of `pin.ref` at the moment the step runs. Code that runs
   after it is out of scope: a dependency's install script run by `npm ci`
@@ -528,10 +549,10 @@ The bootstrap's fetch of the canonical files also has a 60 s timeout,
 capped by the whole-run budget remaining at that point, so a budget
 below 60 s still bounds the fetch phase (issue #25). On transient
 failures (HTTP 429, 5xx, and allowlisted network, timeout, or body-read
-errors), it retries up to 3 times (at most once for timeout errors,
-including `AbortError`) with fixed backoff (1 s, 2 s, 4 s; `Retry-After`
-is not interpreted) only while the remaining whole-run budget exceeds
-the wait time.
+errors), it retries up to 5 times (at most once for timeout errors,
+including `AbortError`) with fixed backoff (2 s, 4 s, 8 s, 16 s, 30 s;
+60 s total; `Retry-After` is not interpreted) only while the remaining
+whole-run budget exceeds the wait time.
 The version probes for biome, ruff, and pmd inside the checker have a 30 s
 timeout; a probe that times out cannot prove a tool absent, so the
 engine is treated as stopped-without-verified-absence and fails.
@@ -601,8 +622,9 @@ unexpected false positive, revert that caller's pin PR to
   `raw.githubusercontent.com/j5ik2o/ci/<ref>/aislop/` から取り寄せ、pin の
   SHA-256 と照合してから子プロセスで実行する。HTTP 429・5xx と許可リストの
   一時的なネットワーク・タイムアウト・本文読み取り例外のみ、`verify-bootstrap.mjs`
-  と同一方針で最大 3 回（タイムアウト系は `AbortError` を含め最大 1 回）、
-  固定バックオフ（1 秒・2 秒・4 秒、`Retry-After` 非解釈）で再試行する。
+  と同一方針で最大 5 回（タイムアウト系は `AbortError` を含め最大 1 回）、
+  固定バックオフ（2 秒・4 秒・8 秒・16 秒・30 秒、合計 60 秒、`Retry-After`
+  非解釈）で再試行する。
   待機時間が全体予算の残り以上になる場合は待機せず即失敗し、他の非 200 応答・
   空の本文・不正応答・リダイレクト・ハッシュ不一致は再試行せず即失敗とする。
 - キャッシュ: 取得したファイルは利用者ごとのキャッシュ

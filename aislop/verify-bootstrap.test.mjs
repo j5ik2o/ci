@@ -192,7 +192,11 @@ async function run(t, root, fetchImpl, options = {}) {
   const outputPath = path.join(tempDir(t), "github-output");
   writeFileSync(outputPath, "");
   const { value: code, log } = await isolated(
-    { GITHUB_OUTPUT: outputPath },
+    {
+      GITHUB_OUTPUT: outputPath,
+      AISLOP_VERIFY_ACTION_REPOSITORY: undefined,
+      AISLOP_VERIFY_ACTION_REF: undefined,
+    },
     async () => {
       const { runCli } = await load();
       return await runCli({
@@ -739,8 +743,8 @@ describe("取得の既定の実装", () => {
     });
     assertGreen(result);
     assert.equal(targetAttempts, 2);
-    assert.deepEqual(sleeps, [1_000]);
-    assertPrints(result, "取得を再試行 (1/3, 1000ms 後)", targetUrl, "HTTP 503");
+    assert.deepEqual(sleeps, [2_000]);
+    assertPrints(result, "取得を再試行 (1/5, 2000ms 後)", targetUrl, "HTTP 503");
   });
 
   it("HTTP 429 → 502 → 200 で回復する（試行 3 回）", async (t) => {
@@ -763,7 +767,7 @@ describe("取得の既定の実装", () => {
     });
     assertGreen(result);
     assert.equal(targetAttempts, 3);
-    assert.deepEqual(sleeps, [1_000, 2_000]);
+    assert.deepEqual(sleeps, [2_000, 4_000]);
   });
 
   it("一時的なネットワーク例外・タイムアウト例外・本文読み取り中断はリトライして 200 で回復する", async (t) => {
@@ -835,7 +839,7 @@ describe("取得の既定の実装", () => {
       });
       assertGreen(result, label);
       assert.equal(targetAttempts, 2, `${label}: 試行回数`);
-      assert.deepEqual(sleeps, [1_000], `${label}: 待機時間`);
+      assert.deepEqual(sleeps, [2_000], `${label}: 待機時間`);
     }
   });
 
@@ -854,8 +858,8 @@ describe("取得の既定の実装", () => {
       },
     });
     assertRed(result, "fetch-failed");
-    assert.equal(fake.calls.length, 4);
-    assert.deepEqual(sleeps, [1_000, 2_000, 4_000]);
+    assert.equal(fake.calls.length, 6);
+    assert.deepEqual(sleeps, [2_000, 4_000, 8_000, 16_000, 30_000]);
 
     const customSleeps = [];
     const customFake = fakeFetch({
@@ -952,7 +956,7 @@ describe("取得の既定の実装", () => {
       });
       assertGreen(result, `HTTP ${status}`);
       assert.equal(targetAttempts, 2, `HTTP ${status}: 試行回数`);
-      assert.deepEqual(sleeps, [1_000], `HTTP ${status}: 待機時間`);
+      assert.deepEqual(sleeps, [2_000], `HTTP ${status}: 待機時間`);
     }
 
     const sleeps600 = [];
@@ -1057,7 +1061,7 @@ describe("取得の既定の実装", () => {
     assert.ok(observedSignals[0] instanceof AbortSignal);
     assert.ok(observedSignals[1] instanceof AbortSignal);
     assert.notEqual(observedSignals[0], observedSignals[1]);
-    assert.deepEqual(sleeps, [1_000]);
+    assert.deepEqual(sleeps, [2_000]);
   });
 
   it("canonicalFetcher の注入オプションが不正な場合は入口で例外を投げる", async () => {
@@ -1399,7 +1403,7 @@ describe("アクション actions/aislop-bootstrap-verify", () => {
     assert.doesNotMatch(readAction(), /^inputs\s*:/m);
   });
 
-  it("verify ステップで NODE_OPTIONS と BASH_ENV を空文字に固定する", () => {
+  it("verify ステップで NODE_OPTIONS と BASH_ENV を空文字に固定し、action_repository と action_ref を明示渡しする", () => {
     const yaml = readAction();
     assert.match(
       yaml,
@@ -1408,6 +1412,14 @@ describe("アクション actions/aislop-bootstrap-verify", () => {
     );
     assert.match(yaml, /^\s+NODE_OPTIONS\s*:\s*""\s*$/m);
     assert.match(yaml, /^\s+BASH_ENV\s*:\s*""\s*$/m);
+    assert.match(
+      yaml,
+      /^\s+AISLOP_VERIFY_ACTION_REPOSITORY\s*:\s*\$\{\{\s*github\.action_repository\s*\}\}\s*$/m,
+    );
+    assert.match(
+      yaml,
+      /^\s+AISLOP_VERIFY_ACTION_REF\s*:\s*\$\{\{\s*github\.action_ref\s*\}\}\s*$/m,
+    );
   });
 
   it("出力 reason を、照合を流すステップの出力から返す", () => {
@@ -1493,5 +1505,428 @@ describe("固定例 tests/fixtures/aislop-caller（validate.yml のジョブが�
     assert.equal(pin.ref, "aislop-check-v7");
     assert.deepEqual(Object.keys(pin.files).sort(), [...NAMES].sort());
     assert.equal(sha256(copy), pin.files["bootstrap.mjs"]);
+  });
+});
+
+function makeCanonicalDir(t, { ref = REF, dir = tempDir(t), files } = {}) {
+  mkdirSync(dir, { recursive: true });
+  const canonical = files ?? canonicalFor(ref);
+  for (const name of NAMES) {
+    if (canonical[name] !== null && canonical[name] !== undefined) {
+      writeFileSync(path.join(dir, name), canonical[name]);
+    }
+  }
+  return dir;
+}
+
+describe("タグ一致時のローカル正本読み（fail-closed）", () => {
+  it("actionRepository='j5ik2o/ci' かつ actionRef === pin.ref で fetch 呼び出し 0 回・ok: true・ハッシュ一致", async (t) => {
+    const ref = "aislop-check-v16";
+    const root = makeCaller(t, { ref });
+    const canonicalDir = makeCanonicalDir(t, { ref });
+    const fake = fakeFetch({ refs: [ref] });
+    const result = await run(t, root, fake.fetchImpl, {
+      actionRepository: "j5ik2o/ci",
+      actionRef: ref,
+      canonicalDir,
+    });
+    assertGreen(result);
+    assert.deepEqual(fake.calls, []);
+    assertPrints(result, ref, ...Object.values(pinFor(ref).files));
+
+    const directCalls = [];
+    const { verifyBootstrapCopy } = await load();
+    const direct = await verifyBootstrapCopy({
+      root,
+      actionRepository: "j5ik2o/ci",
+      actionRef: ref,
+      canonicalDir,
+      fetchCanonical: async (url) => {
+        directCalls.push(url);
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(direct.ok, true);
+    assert.equal(direct.ref, ref);
+    assert.deepEqual(direct.hashes, pinFor(ref).files);
+    assert.deepEqual(directCalls, []);
+  });
+
+  it("環境変数 AISLOP_VERIFY_ACTION_REPOSITORY / AISLOP_VERIFY_ACTION_REF 経由でもローカル正本読みが発動する", async (t) => {
+    const ref = "aislop-check-v16";
+    const root = makeCaller(t, { ref });
+    const canonicalDir = makeCanonicalDir(t, { ref });
+    const outputPath = path.join(tempDir(t), "github-output");
+    writeFileSync(outputPath, "");
+    const fake = fakeFetch({ refs: [ref] });
+    const { value: code, log } = await isolated(
+      {
+        GITHUB_OUTPUT: outputPath,
+        AISLOP_VERIFY_ACTION_REPOSITORY: "j5ik2o/ci",
+        AISLOP_VERIFY_ACTION_REF: ref,
+      },
+      async () => {
+        const { runCli } = await load();
+        return await runCli({
+          root,
+          fetchImpl: fake.fetchImpl,
+          canonicalDir,
+        });
+      },
+    );
+    assertGreen({ code, reasons: reasonLines(outputPath), log });
+    assert.deepEqual(fake.calls, []);
+  });
+
+  it("actionRepository 不一致（evil/ci・空文字・未指定・大文字違い・余白・前後文字列）ではローカル読みせず fetch 経路へフォールバックする", async (t) => {
+    const ref = "aislop-check-v16";
+    for (const actionRepository of [
+      "evil/ci",
+      "",
+      undefined,
+      "J5ik2o/CI",
+      "j5ik2o/ci ",
+      "xj5ik2o/ci",
+      "j5ik2o/ci/x",
+    ]) {
+      const root = makeCaller(t, { ref });
+      const canonicalDir = makeCanonicalDir(t, { ref });
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository,
+        actionRef: ref,
+        canonicalDir,
+      });
+      assertGreen(result, `actionRepository=${JSON.stringify(actionRepository)}`);
+      assert.equal(fake.calls.length, 3);
+    }
+  });
+
+  it("actionRef !== pin.ref（別版・前方一致・余白・refs/tags/ 付き・大文字違い）ではローカル読みせず fetch 経路へフォールバックする", async (t) => {
+    const pinRef = "aislop-check-v16";
+    for (const actionRef of [
+      "aislop-check-v15",
+      "aislop-check-v160",
+      "aislop-check-v1",
+      " aislop-check-v16",
+      "refs/tags/aislop-check-v16",
+      "AISLOP-CHECK-V16",
+    ]) {
+      const root = makeCaller(t, { ref: pinRef });
+      const canonicalDir = makeCanonicalDir(t, { ref: "aislop-check-v15" });
+      const fake = fakeFetch({ refs: [pinRef] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef,
+        canonicalDir,
+      });
+      assertGreen(result, `actionRef=${JSON.stringify(actionRef)}`);
+      assert.equal(fake.calls.length, 3);
+    }
+  });
+
+  it("runCli は AISLOP_VERIFY_* 未設定時に GITHUB_ACTION_REPOSITORY / GITHUB_ACTION_REF を読まず fetch 経路へフォールバックする", async (t) => {
+    const ref = "aislop-check-v16";
+    const root = makeCaller(t, { ref });
+    const canonicalDir = makeCanonicalDir(t, { ref });
+    const outputPath = path.join(tempDir(t), "github-output");
+    writeFileSync(outputPath, "");
+    const fake = fakeFetch({ refs: [ref] });
+    const { value: code, log } = await isolated(
+      {
+        GITHUB_OUTPUT: outputPath,
+        AISLOP_VERIFY_ACTION_REPOSITORY: undefined,
+        AISLOP_VERIFY_ACTION_REF: undefined,
+        GITHUB_ACTION_REPOSITORY: "j5ik2o/ci",
+        GITHUB_ACTION_REF: ref,
+      },
+      async () => {
+        const { runCli } = await load();
+        return await runCli({
+          root,
+          fetchImpl: fake.fetchImpl,
+          canonicalDir,
+        });
+      },
+    );
+    assertGreen({ code, reasons: reasonLines(outputPath), log });
+    assert.equal(fake.calls.length, 3);
+  });
+
+  it("兄弟ディレクトリ（root=<tmp>/work、canonicalDir=<tmp>/work-canonical）は誤拒否せずローカル正本読みが成功する（fetch 0 回）", async (t) => {
+    const ref = "aislop-check-v16";
+    const base = tempDir(t);
+    const root = path.join(base, "work");
+    mkdirSync(path.join(root, "scripts"), { recursive: true });
+    writeFileSync(copyPath(root), canonicalFor(ref)["bootstrap.mjs"]);
+    writeFileSync(pinPath(root), `${JSON.stringify(pinFor(ref), null, 2)}\n`);
+    const canonicalDir = makeCanonicalDir(t, {
+      ref,
+      dir: path.join(base, "work-canonical"),
+    });
+    const fake = fakeFetch({ refs: [ref] });
+    const result = await run(t, root, fake.fetchImpl, {
+      actionRepository: "j5ik2o/ci",
+      actionRef: ref,
+      canonicalDir,
+    });
+    assertGreen(result);
+    assert.deepEqual(fake.calls, []);
+  });
+
+  it("存在しない・通常ファイル・空文字・null の canonicalDir は fail-closed で失敗する（fetch 0 回）", async (t) => {
+    const ref = "aislop-check-v16";
+    const regularFile = path.join(tempDir(t), "not-a-dir");
+    writeFileSync(regularFile, "not a directory\n");
+    const cases = [
+      ["存在しないパス", path.join(tempDir(t), "does-not-exist")],
+      ["通常ファイル", regularFile],
+      ["空文字", ""],
+      ["null", null],
+    ];
+    for (const [label, canonicalDir] of cases) {
+      const root = makeCaller(t, { ref });
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir,
+      });
+      assertRed(result, "canonical-invalid", label);
+      assert.deepEqual(fake.calls, [], `${label}: fetch 0 回`);
+    }
+  });
+
+  it("canonicalDir を注入しない本番 CLI 経路（DEFAULT_CANONICAL_DIR）で外部配置は緑・root 配下は fail-closed（fetch 0 回）", (t) => {
+    const ref = "aislop-check-v16";
+    const verifierSource = readFileSync(CLI_PATH);
+
+    // 1) ワークスペース外の配置 → exit 0, reason=ok, fetch 0 回
+    {
+      const root = makeCaller(t, { ref });
+      const outsideDir = makeCanonicalDir(t, { ref });
+      const copiedCli = path.join(outsideDir, "verify-bootstrap.mjs");
+      writeFileSync(copiedCli, verifierSource);
+      const setup = childSetup(t);
+      const child = spawnSync(
+        process.execPath,
+        ["--import", PRELOAD_URL, copiedCli, root],
+        {
+          cwd: setup.cwd,
+          env: {
+            ...setup.env,
+            AISLOP_VERIFY_ACTION_REPOSITORY: "j5ik2o/ci",
+            AISLOP_VERIFY_ACTION_REF: ref,
+          },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      const result = { ...setup.outcome(child), fetched: setup.fetched() };
+      assertGreen(result, "DEFAULT_CANONICAL_DIR 外部配置");
+      assert.deepEqual(result.fetched, []);
+    }
+
+    // 2) ワークスペース配下の配置 → exit 1, reason=canonical-invalid, fetch 0 回
+    {
+      const root = makeCaller(t, { ref });
+      const insideDir = makeCanonicalDir(t, {
+        ref,
+        dir: path.join(root, ".shared-ci", "aislop"),
+      });
+      const copiedCli = path.join(insideDir, "verify-bootstrap.mjs");
+      writeFileSync(copiedCli, verifierSource);
+      const setup = childSetup(t);
+      const child = spawnSync(
+        process.execPath,
+        ["--import", PRELOAD_URL, copiedCli, root],
+        {
+          cwd: setup.cwd,
+          env: {
+            ...setup.env,
+            AISLOP_VERIFY_ACTION_REPOSITORY: "j5ik2o/ci",
+            AISLOP_VERIFY_ACTION_REF: ref,
+          },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      const result = { ...setup.outcome(child), fetched: setup.fetched() };
+      assertRed(result, "canonical-invalid", "DEFAULT_CANONICAL_DIR root 配下");
+      assert.deepEqual(result.fetched, []);
+    }
+  });
+
+  it("canonicalDir が root と同一・root 配下・シンボリックリンク経由で root 配下なら fail-closed（fetch 0 回）", async (t) => {
+    const ref = "aislop-check-v16";
+
+    // 1) canonicalDir === root
+    {
+      const root = makeCaller(t, { ref });
+      makeCanonicalDir(t, { ref, dir: root });
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir: root,
+      });
+      assertRed(result, "canonical-invalid", "canonicalDir === root");
+      assert.deepEqual(fake.calls, []);
+    }
+
+    // 2) canonicalDir が root 配下のサブディレクトリ
+    {
+      const root = makeCaller(t, { ref });
+      const subDir = path.join(root, ".shared-ci", "aislop");
+      makeCanonicalDir(t, { ref, dir: subDir });
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir: subDir,
+      });
+      assertRed(result, "canonical-invalid", "canonicalDir が root 配下");
+      assert.deepEqual(fake.calls, []);
+    }
+
+    // 3) canonicalDir がシンボリックリンク経由で root 配下を指す
+    {
+      const root = makeCaller(t, { ref });
+      const subDir = path.join(root, "inside-canonical");
+      makeCanonicalDir(t, { ref, dir: subDir });
+      const outerLink = path.join(tempDir(t), "link-to-inside");
+      symlinkSync(subDir, outerLink, "dir");
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir: outerLink,
+      });
+      assertRed(result, "canonical-invalid", "symlink 経由で root 配下");
+      assert.deepEqual(fake.calls, []);
+    }
+
+    // 4) 大文字小文字を区別しない FS でケース違いの root 配下パスも fail-closed
+    {
+      const root = makeCaller(t, { ref });
+      const subDir = path.join(root, "inside-case");
+      makeCanonicalDir(t, { ref, dir: subDir });
+      const upperSubDir = path.join(root, "INSIDE-CASE");
+      if (existsSync(upperSubDir)) {
+        const fake = fakeFetch({ refs: [ref] });
+        const result = await run(t, root, fake.fetchImpl, {
+          actionRepository: "j5ik2o/ci",
+          actionRef: ref,
+          canonicalDir: upperSubDir,
+        });
+        assertRed(result, "canonical-invalid", "大文字小文字違いで root 配下");
+        assert.deepEqual(fake.calls, []);
+      }
+    }
+  });
+
+  it("ローカル正本ファイルがシンボリックリンク・0 バイト空・欠損なら fail-closed（fetch 0 回）", async (t) => {
+    const ref = "aislop-check-v16";
+
+    // シンボリックリンク
+    for (const name of NAMES) {
+      const root = makeCaller(t, { ref });
+      const canonicalDir = makeCanonicalDir(t, { ref });
+      const targetDir = makeCanonicalDir(t, { ref });
+      rmSync(path.join(canonicalDir, name));
+      symlinkSync(path.join(targetDir, name), path.join(canonicalDir, name));
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir,
+      });
+      assertRed(result, "canonical-invalid", `symlink: ${name}`);
+      assert.deepEqual(fake.calls, []);
+    }
+
+    // 0 バイト空ファイル
+    for (const name of NAMES) {
+      const root = makeCaller(t, { ref });
+      const canonicalDir = makeCanonicalDir(t, { ref });
+      writeFileSync(path.join(canonicalDir, name), Buffer.alloc(0));
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir,
+      });
+      assertRed(result, "canonical-invalid", `empty: ${name}`);
+      assert.deepEqual(fake.calls, []);
+    }
+
+    // 欠損
+    for (const name of NAMES) {
+      const root = makeCaller(t, { ref });
+      const canonicalDir = makeCanonicalDir(t, { ref });
+      rmSync(path.join(canonicalDir, name));
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir,
+      });
+      assertRed(result, "canonical-invalid", `missing: ${name}`);
+      assert.deepEqual(fake.calls, []);
+    }
+  });
+
+  it("ローカル一致経路で scripts/aislop-check-bootstrap.mjs 改ざんを copy-mismatch で検出する（fetch 0 回）", async (t) => {
+    const ref = "aislop-check-v16";
+    const tampered = appendLine(canonicalFor(ref)["bootstrap.mjs"]);
+    const root = makeCaller(t, { ref, copy: tampered });
+    const canonicalDir = makeCanonicalDir(t, { ref });
+    const fake = fakeFetch({ refs: [ref] });
+    const result = await run(t, root, fake.fetchImpl, {
+      actionRepository: "j5ik2o/ci",
+      actionRef: ref,
+      canonicalDir,
+    });
+    assertRed(result, "copy-mismatch");
+    assert.deepEqual(fake.calls, []);
+  });
+
+  it("ローカル一致経路で scripts/aislop-check-pin.json の 3 キーすべてのハッシュ改ざんを pin-mismatch で検出する（fetch 0 回）", async (t) => {
+    const ref = "aislop-check-v16";
+    for (const name of NAMES) {
+      const other = sha256(`tampered pin hash: ${name}`);
+      const root = makeCaller(t, {
+        ref,
+        pin: withFile(pinFor(ref), name, other),
+      });
+      const canonicalDir = makeCanonicalDir(t, { ref });
+      const fake = fakeFetch({ refs: [ref] });
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: ref,
+        canonicalDir,
+      });
+      assertRed(result, "pin-mismatch", name);
+      assert.deepEqual(fake.calls, [], `${name}: fetch 0 回`);
+    }
+  });
+
+  it("pin.ref 形式不正・下限未満は actionRef が一致しても bad-pin で先に失敗する（fetch 0 回）", async (t) => {
+    for (const badRef of ["main", "aislop-check-v5"]) {
+      const canonical = canonicalFor(REF);
+      const root = makeCaller(t, {
+        copy: canonical["bootstrap.mjs"],
+        pin: { ...pinFor(REF, canonical), ref: badRef },
+      });
+      const canonicalDir = makeCanonicalDir(t, { files: canonical });
+      const fake = lenientFetch(canonical);
+      const result = await run(t, root, fake.fetchImpl, {
+        actionRepository: "j5ik2o/ci",
+        actionRef: badRef,
+        canonicalDir,
+      });
+      assertRed(result, "bad-pin", badRef);
+      assert.deepEqual(fake.calls, []);
+    }
   });
 });

@@ -54,13 +54,11 @@ function collectErrors(root) {
 
 function classifyFetchError(error) {
   const errors = collectErrors(error);
-  const blocked =
-    errors.length === 0 ||
-    errors.some(
-      (item) =>
-        (typeof item.message === "string" && /\bredirect\b/i.test(item.message)) ||
-        NON_RETRYABLE_CODES.has(item.code),
-    );
+  const blocked = errors.some(
+    (item) =>
+      (typeof item.message === "string" && /\bredirect\b/i.test(item.message)) ||
+      NON_RETRYABLE_CODES.has(item.code),
+  );
   if (blocked) return { retryable: false, timeout: false };
   const retryable = errors.some(
     (item) => RETRYABLE_NAMES.has(item.name) || (typeof item.code === "string" && RETRYABLE_CODES.has(item.code)),
@@ -72,7 +70,7 @@ function classifyFetchError(error) {
   return { retryable: true, timeout };
 }
 
-function validateRetryOptions({ retryDelaysMs, maxRetries, sleep, now }) {
+function validateRetryOptions({ retryDelaysMs, maxRetries, sleep, now, budgetMs, startedAt }) {
   if (!Array.isArray(retryDelaysMs) || !retryDelaysMs.every((ms) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0)) {
     throw new RangeError("retryDelaysMs は有限な非負数の配列でなければならない");
   }
@@ -81,6 +79,8 @@ function validateRetryOptions({ retryDelaysMs, maxRetries, sleep, now }) {
   }
   if (typeof sleep !== "function") throw new TypeError("sleep は関数でなければならない");
   if (typeof now !== "function") throw new TypeError("now は関数でなければならない");
+  if (budgetMs !== undefined && (typeof budgetMs !== "number" || !Number.isFinite(budgetMs) || budgetMs < 0)) throw new RangeError("budgetMs は有限な非負数でなければならない");
+  if (startedAt !== undefined && (typeof startedAt !== "number" || !Number.isFinite(startedAt))) throw new RangeError("startedAt は有限数でなければならない");
 }
 
 export function verifySelfHash(bootstrapPath, pin) {
@@ -148,7 +148,7 @@ export function writeVerifiedCache(cacheDir, name, buffer) {
     writeFileSync(tempPath, buffer);
     renameSync(tempPath, cachePath);
   } catch (error) {
-    try { unlinkSync(tempPath); } catch {}
+    try { unlinkSync(tempPath); } catch { /* 一時ファイルを消せなくても元の失敗を優先 */ }
     throw error;
   }
   return cachePath;
@@ -165,7 +165,7 @@ async function fetchOnce(fetchImpl, url, timeoutMs) {
     return { detail: "応答が不正", retryable: false, timeout: false };
   }
   if (response.status !== 200) {
-    try { await response.body?.cancel?.(); } catch {}
+    try { await response.body?.cancel?.(); } catch { /* 本文破棄の失敗より元の HTTP エラーを優先 */ }
     return { detail: `HTTP ${response.status}`, retryable: isRetryableStatus(response.status), timeout: false };
   }
   if (typeof response.arrayBuffer !== "function") {
@@ -191,7 +191,7 @@ export async function fetchCanonicalFile(ref, name, expectedHash, cacheDir, time
     budgetMs,
     startedAt,
   } = options;
-  validateRetryOptions({ retryDelaysMs, maxRetries, sleep, now });
+  validateRetryOptions({ retryDelaysMs, maxRetries, sleep, now, budgetMs, startedAt });
   const cachePath = path.join(cacheDir, name);
   if (existsSync(cachePath) && sha256(readFileSync(cachePath)) === expectedHash) return cachePath;
   const url = `${RAW_BASE}/${ref}/aislop/${name}`;
@@ -221,8 +221,8 @@ export async function fetchCanonicalFile(ref, name, expectedHash, cacheDir, time
     if (!retryable || attempt === maxRetries) throw wrap(lastDetail);
     const delayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
     const left = remainingBudgetMs(totalBudgetMs, originAt, now());
-    if (left <= 0 || delayMs >= left) throw wrap(lastDetail);
-    try { console.error(`正本 ${name} の取得を再試行 (${attempt + 1}/${maxRetries}, ${delayMs}ms 後): ${lastDetail}`); } catch {}
+    if (delayMs >= left) throw wrap(lastDetail);
+    try { console.error(`正本 ${name} の取得を再試行 (${attempt + 1}/${maxRetries}, ${delayMs}ms 後): ${lastDetail}`); } catch { /* ログ出力の失敗で再試行を止めない */ }
     await sleep(delayMs);
   }
   const actualHash = sha256(buffer);
@@ -303,9 +303,9 @@ function createGroupEscalation(child, useGroup, onSettled, graceMs) {
   let groupPoll = null;
   const signalGroup = (signal) => {
     if (useGroup && child.pid) {
-      try { process.kill(-child.pid, signal); return; } catch {}
+      try { process.kill(-child.pid, signal); return; } catch { /* グループへ送れなければ直接の子へ送る */ }
     }
-    try { child.kill(signal); } catch {}
+    try { child.kill(signal); } catch { /* 終了済みなら何もしない */ }
   };
   const groupAlive = () => {
     if (!useGroup || !child.pid) return false;

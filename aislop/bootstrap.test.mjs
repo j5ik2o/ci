@@ -1407,6 +1407,313 @@ describe("正本取得の一時障害リトライ", () => {
         }),
       TypeError,
     );
+    for (const badBudget of [-1, Number.NaN, Number.POSITIVE_INFINITY, "1000"]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            budgetMs: badBudget,
+          }),
+        RangeError,
+      );
+    }
+    for (const badStartedAt of [Number.NaN, Number.POSITIVE_INFINITY, "0"]) {
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: dummyFetch,
+            startedAt: badStartedAt,
+          }),
+        RangeError,
+      );
+    }
+  });
+
+  it("budgetMs と timeoutMs が異なるとき、startedAt と now() からの残り予算で試行タイムアウトを配線する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const observedTimeouts = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      observedTimeouts.push(ms);
+      return realTimeout(ms);
+    });
+    const sleeps = [];
+    let currentTime = 12_000; // startedAt(10_000) より 2_000ms 経過済み
+    let attempts = 0;
+    const fetchImpl = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        currentTime += 500; // 試行 1 に 500ms 消費 -> 残り 2_500ms
+        return new Response("unavailable", { status: 503 });
+      }
+      return okResponse();
+    };
+    const cachePath = await fetchCanonicalFile(
+      ref,
+      fileName,
+      expectedHash,
+      cacheDir,
+      60_000, // timeoutMs は 60_000 だが、budgetMs=5_000 と startedAt=10_000 が優先される
+      {
+        fetchImpl,
+        budgetMs: 5_000,
+        startedAt: 10_000,
+        now: () => currentTime,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          currentTime += ms; // 1_000ms 待機 -> 残り 1_500ms
+        },
+      },
+    );
+    assert.equal(attempts, 2);
+    assert.deepEqual(sleeps, [1_000]);
+    assert.deepEqual(observedTimeouts, [3_000, 1_500]);
+    assert.deepEqual(readFileSync(cachePath), bodyBytes);
+  });
+
+  it("残り予算 0（timeoutMs=0 または remaining<=0）のときは fetchImpl を 1 回も呼ばずに失敗する", async (t) => {
+    for (const [label, timeoutMs, options] of [
+      ["timeoutMs = 0", 0, {}],
+      [
+        "remaining <= 0 (startedAt + budgetMs <= now)",
+        60_000,
+        { budgetMs: 5_000, startedAt: 10_000, now: () => 15_000 },
+      ],
+      [
+        "remaining < 0",
+        60_000,
+        { budgetMs: 5_000, startedAt: 10_000, now: () => 16_000 },
+      ],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, timeoutMs, {
+            fetchImpl: async () => {
+              attempts += 1;
+              return okResponse();
+            },
+            ...options,
+          }),
+        /制限時間を超過/,
+        label,
+      );
+      assert.equal(attempts, 0, `${label}: fetchImpl を呼ばない`);
+    }
+  });
+
+  it("許可リストのエラーコードおよびエラー名全件がリトライ対象として回復する", async (t) => {
+    const retryableCodes = [
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ECONNABORTED",
+      "EPIPE",
+      "ENOTFOUND",
+      "EAI_AGAIN",
+      "EHOSTUNREACH",
+      "ENETUNREACH",
+      "UND_ERR_SOCKET",
+      "UND_ERR_CLOSED",
+      "UND_ERR_DESTROYED",
+      "UND_ERR_ABORTED",
+      "ETIMEDOUT",
+      "UND_ERR_CONNECT_TIMEOUT",
+      "UND_ERR_HEADERS_TIMEOUT",
+      "UND_ERR_BODY_TIMEOUT",
+    ];
+    for (const code of retryableCodes) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      const cachePath = await fetchCanonicalFile(
+        ref,
+        fileName,
+        expectedHash,
+        cacheDir,
+        60_000,
+        {
+          fetchImpl: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              throw new TypeError("fetch failed", {
+                cause: Object.assign(new Error(`err ${code}`), { code }),
+              });
+            }
+            return okResponse();
+          },
+          sleep: async () => {},
+        },
+      );
+      assert.equal(attempts, 2, `code=${code}`);
+      assert.deepEqual(readFileSync(cachePath), bodyBytes, `code=${code}`);
+    }
+    const retryableNames = [
+      "SocketError",
+      "TimeoutError",
+      "AbortError",
+      "ConnectTimeoutError",
+      "HeadersTimeoutError",
+      "BodyTimeoutError",
+    ];
+    for (const name of retryableNames) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      const cachePath = await fetchCanonicalFile(
+        ref,
+        fileName,
+        expectedHash,
+        cacheDir,
+        60_000,
+        {
+          fetchImpl: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              const err = new Error(`err ${name}`);
+              err.name = name;
+              throw err;
+            }
+            return okResponse();
+          },
+          sleep: async () => {},
+        },
+      );
+      assert.equal(attempts, 2, `name=${name}`);
+      assert.deepEqual(readFileSync(cachePath), bodyBytes, `name=${name}`);
+    }
+  });
+
+  it("redirect 文言と許可リスト code を併せ持つ例外や NON_RETRYABLE_CODES は 1 回で即失敗する", async (t) => {
+    const cases = [
+      [
+        "redirect 文言 + ECONNRESET",
+        () =>
+          new TypeError("unexpected redirect", {
+            cause: Object.assign(new Error("read ECONNRESET"), {
+              code: "ECONNRESET",
+            }),
+          }),
+      ],
+      [
+        "cause に redirect 文言 + 親に UND_ERR_SOCKET",
+        () =>
+          Object.assign(
+            new Error("socket error", { cause: new Error("redirect blocked") }),
+            { code: "UND_ERR_SOCKET" },
+          ),
+      ],
+      [
+        "ERR_INVALID_URL",
+        () => Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL" }),
+      ],
+      [
+        "ERR_INVALID_ARG_TYPE + ECONNRESET cause",
+        () =>
+          Object.assign(
+            new TypeError("Invalid arg type", {
+              cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+            }),
+            { code: "ERR_INVALID_ARG_TYPE" },
+          ),
+      ],
+      [
+        "ERR_INVALID_ARG_VALUE",
+        () =>
+          Object.assign(new TypeError("Invalid arg value"), {
+            code: "ERR_INVALID_ARG_VALUE",
+          }),
+      ],
+    ];
+    for (const [label, makeError] of cases) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      const sleeps = [];
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: async () => {
+              attempts += 1;
+              throw makeError();
+            },
+            sleep: async (ms) => {
+              sleeps.push(ms);
+            },
+          }),
+        /取得できませんでした/,
+        label,
+      );
+      assert.equal(attempts, 1, `${label}: 1 回のみ`);
+      assert.deepEqual(sleeps, [], `${label}: 待機なし`);
+    }
+  });
+
+  it("response.body.cancel() が reject しても元の HTTP エラーが隠されない", async (t) => {
+    for (const [status, expectedAttempts] of [
+      [404, 1],
+      [503, 4],
+    ]) {
+      const cacheDir = makeTempCache(t);
+      let attempts = 0;
+      let cancelCalls = 0;
+      await assert.rejects(
+        () =>
+          fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+            fetchImpl: async () => {
+              attempts += 1;
+              return {
+                status,
+                body: {
+                  cancel: async () => {
+                    cancelCalls += 1;
+                    throw new Error("cancel failed");
+                  },
+                },
+              };
+            },
+            sleep: async () => {},
+          }),
+        new RegExp(`HTTP ${status}`),
+        `status=${status}`,
+      );
+      assert.equal(attempts, expectedAttempts, `status=${status}`);
+      assert.equal(cancelCalls, expectedAttempts, `status=${status}`);
+    }
+  });
+
+  it("maxRetries が retryDelaysMs.length より大きいときは末尾遅延を再利用する", async (t) => {
+    const cacheDir = makeTempCache(t);
+    const sleeps = [];
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        fetchCanonicalFile(ref, fileName, expectedHash, cacheDir, 60_000, {
+          fetchImpl: async () => {
+            attempts += 1;
+            return new Response("unavailable", { status: 503 });
+          },
+          retryDelaysMs: [100, 200],
+          maxRetries: 4,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      /HTTP 503/,
+    );
+    assert.equal(attempts, 5);
+    assert.deepEqual(sleeps, [100, 200, 200, 200]);
+  });
+
+  it("bootstrap.mjs は 400 行以下であり、空の catch ブロックを含まない", () => {
+    const source = readFileSync(path.join(here, "bootstrap.mjs"), "utf8");
+    const lineCount = source.trimEnd().split("\n").length;
+    assert.ok(
+      lineCount <= 400,
+      `aislop/bootstrap.mjs が 400 行を超えている（現在 ${lineCount} 行）`,
+    );
+    assert.doesNotMatch(
+      source,
+      /catch(?:\s*\([^)]*\))?\s*\{\s*\}/,
+      "aislop/bootstrap.mjs に空の catch ブロックが残っている（eslint/no-empty 違反）",
+    );
   });
 
   it("リトライ時に console.error へ 1 行ログを出し、console.error が例外を投げても続行する", async (t) => {

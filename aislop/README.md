@@ -528,9 +528,10 @@ The bootstrap's fetch of the canonical files also has a 60 s timeout,
 capped by the whole-run budget remaining at that point, so a budget
 below 60 s still bounds the fetch phase (issue #25). On transient
 failures (HTTP 429, 5xx, and allowlisted network, timeout, or body-read
-errors), it retries up to 3 times (at most once for timeout errors) with
-fixed backoff (1 s, 2 s, 4 s; `Retry-After` is not interpreted) only
-while the remaining whole-run budget exceeds the wait time.
+errors), it retries up to 3 times (at most once for timeout errors,
+including `AbortError`) with fixed backoff (1 s, 2 s, 4 s; `Retry-After`
+is not interpreted) only while the remaining whole-run budget exceeds
+the wait time.
 The version probes for biome, ruff, and pmd inside the checker have a 30 s
 timeout; a probe that times out cannot prove a tool absent, so the
 engine is treated as stopped-without-verified-absence and fails.
@@ -600,10 +601,10 @@ unexpected false positive, revert that caller's pin PR to
   `raw.githubusercontent.com/j5ik2o/ci/<ref>/aislop/` から取り寄せ、pin の
   SHA-256 と照合してから子プロセスで実行する。HTTP 429・5xx と許可リストの
   一時的なネットワーク・タイムアウト・本文読み取り例外のみ、`verify-bootstrap.mjs`
-  と同一方針で最大 3 回（タイムアウト系は最大 1 回）、固定バックオフ
-  （1 秒・2 秒・4 秒、`Retry-After` 非解釈）で再試行する。待機時間が全体予算の
-  残り以上になる場合は待機せず即失敗し、他の非 200 応答・空の本文・不正応答・
-  リダイレクト・ハッシュ不一致は再試行せず即失敗とする。
+  と同一方針で最大 3 回（タイムアウト系は `AbortError` を含め最大 1 回）、
+  固定バックオフ（1 秒・2 秒・4 秒、`Retry-After` 非解釈）で再試行する。
+  待機時間が全体予算の残り以上になる場合は待機せず即失敗し、他の非 200 応答・
+  空の本文・不正応答・リダイレクト・ハッシュ不一致は再試行せず即失敗とする。
 - キャッシュ: 取得したファイルは利用者ごとのキャッシュ
   （既定 `~/.cache/aislop-check/<ref>/`、`XDG_CACHE_HOME` があればその配下、
   `AISLOP_CHECK_CACHE_DIR` で変更可）へ置く。リポジトリの中に置くと
